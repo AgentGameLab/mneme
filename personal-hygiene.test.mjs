@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -78,6 +78,7 @@ test('2,000 rows: deterministic dry run, protected rows, curation and idempotent
   const checkedPaths = []
   const dry = runPersonalHygiene({ ...options, pathExistsFn: path => { checkedPaths.push(path); return existsSync(path) } })
   assert.equal(dry.dryRun, true)
+  assert.equal(dry.dbPath, realpathSync(options.dbPath))
   assert.equal(dry.llmCalls, 0)
   assert.equal(dry.scannedMemories, 2_000)
   assert.equal(dry.metaKnowledgeTotal, 6)
@@ -120,6 +121,7 @@ test('both CLI entry points default to dry run even in TEMP, with no source WAL/
   const before = snapshot(options.dbPath)
   const env = {
     ...process.env, HOME: dir, USERPROFILE: dir, TOKENMEM_DB_PATH: options.dbPath,
+    MNEME_ENV_FILE: join(dir, 'absent.env'),
     MNEME_CLAUDE_MEMORY_DIRS: dir, MNEME_CODEX_MEMORY_DIRS: dir,
   }
   for (const [script, leading, flags] of [
@@ -135,6 +137,7 @@ test('both CLI entry points default to dry run even in TEMP, with no source WAL/
     assert.equal(result.status, 0, result.stderr || result.error?.message)
     const report = JSON.parse(result.stdout)
     assert.equal(report.dryRun, true)
+    assert.equal(report.dbPath, realpathSync(options.dbPath))
     assert.equal(report.scannedMemories, 1)
     assert.equal(report.llmCalls, 0)
     assert.equal(report.needsLlmCuration, false)
@@ -143,5 +146,45 @@ test('both CLI entry points default to dry run even in TEMP, with no source WAL/
     assert.equal(existsSync(options.dbPath + '-wal'), false)
     assert.equal(existsSync(options.dbPath + '-shm'), false)
     t.diagnostic(`${script} ${flags.length ? 'explicit' : 'default'} dry run ${(performance.now() - start).toFixed(2)} ms wall time`)
+  }
+})
+
+test('hygiene loads the configured env file, reports its DB and guards apply in both CLIs', t => {
+  const { db, dir, seed, options } = fixture(t)
+  seed('A fixture memory')
+  db.close()
+  const envFile = join(dir, 'hygiene.env')
+  writeFileSync(envFile, `MNEME_DB_PATH=${options.dbPath}\n`, 'utf8')
+  const env = {
+    ...process.env, HOME: dir, USERPROFILE: dir, MNEME_ENV_FILE: envFile,
+    MNEME_CLAUDE_MEMORY_DIRS: dir, MNEME_CODEX_MEMORY_DIRS: dir,
+  }
+  delete env.TOKENMEM_DB_PATH
+  delete env.MNEME_DB_PATH
+  const dbPath = realpathSync(options.dbPath)
+  assert.equal(runPersonalHygiene({ env }).dbPath, dbPath)
+
+  for (const [script, leading] of [['./index.mjs', ['--consolidate-fast']], ['./scripts/personal-hygiene.mjs', []]]) {
+    const run = (flags, childEnv = env) => spawnSync(process.execPath, [here(script), ...leading, ...flags], {
+      cwd: tmpdir(), env: childEnv, encoding: 'utf8', timeout: 8_000,
+    })
+    const dry = run(['--dry-run', '--format', 'json'])
+    assert.equal(dry.status, 0, dry.stderr)
+    assert.equal(JSON.parse(dry.stdout).dbPath, dbPath)
+    const print = run(['--dry-run'])
+    assert.equal(print.status, 0, print.stderr)
+    assert.ok(print.stdout.includes(`dbPath: ${dbPath}`))
+
+    const noDb = { ...env, MNEME_ENV_FILE: join(dir, 'absent.env') }
+    const refused = run(['--apply'], noDb)
+    assert.equal(refused.status, 1, refused.stderr)
+    assert.match(refused.stderr, /--apply requires --db/)
+    assert.equal(refused.stdout, '')
+
+    for (const [flags, applyEnv] of [[[], env], [['--db', options.dbPath], noDb], [[], { ...noDb, TOKENMEM_DB_PATH: options.dbPath }]]) {
+      const applied = run(['--apply', '--format', 'json', ...flags], applyEnv)
+      assert.equal(applied.status, 0, applied.stderr)
+      assert.equal(JSON.parse(applied.stdout).dbPath, dbPath)
+    }
   }
 })

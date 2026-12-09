@@ -58,10 +58,10 @@ function warnFallback({ stateDir, httpUrl }, home, body, err) {
   }
 }
 
-export async function recallOverHttp(cfg, home, body) {
+export async function recallOverHttp(cfg, home, body, { headers: requestHeaders } = {}) {
   if (!cfg.httpUrl) return null
   const signal = AbortSignal.timeout(Math.min(cfg.httpTimeoutMs, 2 ** 31 - 1))
-  const headers = { 'Content-Type': 'application/json' }
+  const headers = { ...requestHeaders, 'Content-Type': 'application/json' }
   if (process.env.MNEME_HOST_TOKEN) headers.Authorization = `Bearer ${process.env.MNEME_HOST_TOKEN}`
   let failure
   try {
@@ -71,6 +71,12 @@ export async function recallOverHttp(cfg, home, body) {
     headers['Content-Length'] = Buffer.byteLength(data)
     const reply = await new Promise((resolveReply, reject) => {
       const req = request(url, { method: 'POST', headers, signal }, response => {
+        // Authentication and privacy denials must survive the CLI fallback.
+        if (response.statusCode === 401 || response.statusCode === 403) {
+          response.destroy()
+          resolveReply({ payload: { hits: [] } })
+          return
+        }
         if (response.statusCode !== 200) {
           response.destroy()
           resolveReply({ error: `HTTP ${response.statusCode}` })

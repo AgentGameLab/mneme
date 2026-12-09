@@ -46,9 +46,34 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from '
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shouldTriggerPromptRecall, userPromptText, selectPromptRecallHits } from './prompt-recall-trigger.mjs'
+import { enforcePrivacyPolicy } from '../lib/personal-federation.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.USERPROFILE || process.env.HOME || __dirname
+const daemonSession = [
+  'CRON_TASK_ID', 'CRON_DISPATCH_ID', 'DAEMON_CHILD', 'DAEMON_SESSION', 'DAEMON_CLAUDE_ERROR_LOG',
+  'TOWN_DAEMON_ID', 'XQQ_DAEMON_SESSION', 'DETACHED_TASK_ID', 'FEISHU_CHAT_ID', 'FEISHU_CHAT_TYPE',
+].some(key => Boolean(process.env[key]))
+
+const privacyContext = {}
+const privacyHeaders = {}
+for (const [field, header, primaryKey, aliasKey] of [
+  ['namespace', 'X-Memory-Namespace', 'MNEME_NAMESPACE', 'XQQ_MEMORY_NAMESPACE'],
+  ['channelContext', 'X-Channel-Context', 'MNEME_CHANNEL_CONTEXT', 'XQQ_CHANNEL_CONTEXT'],
+  ['callerRole', 'X-Caller-Role', 'MNEME_CALLER_ROLE', 'XQQ_CALLER_ROLE'],
+]) {
+  const primary = process.env[primaryKey]
+  const alias = process.env[aliasKey]
+  for (const value of [primary, alias]) {
+    if (value !== undefined && !enforcePrivacyPolicy({ [field]: value }).allowed) process.exit(0)
+  }
+  const value = primary ?? alias
+  if (value !== undefined) {
+    privacyContext[field] = value
+    privacyHeaders[header] = value
+  }
+}
+if (!enforcePrivacyPolicy(privacyContext, { requireExplicitChannel: daemonSession }).allowed) process.exit(0)
 
 // Parse a positive integer env var. Silently falls back to `fallback` on
 // missing, non-numeric, negative, or NaN values — hook is fail-soft, we
@@ -171,7 +196,7 @@ async function runRecall(query, sessionId) {
     // the server takes its own 150 ms for fusion (see recallMemoriesHybrid),
     // so the embedding gets httpTimeoutMs − 250 — 1250 ms at the default.
     deadline_ms: Math.max(300, CFG.httpTimeoutMs - 100),
-  })
+  }, { headers: privacyHeaders })
   if (viaHttp) return viaHttp
 
   const args = [

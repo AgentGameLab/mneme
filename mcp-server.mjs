@@ -138,8 +138,10 @@ const privacyFields = [
   ['channelContext', ['channel_context', 'channelContext'], 'x-channel-context'],
   ['callerRole', ['caller_role', 'callerRole'], 'x-caller-role'],
 ]
+const daemonHosts = new Set((process.env.MNEME_DAEMON_HOSTS || '').split(',').map(host => host.trim()).filter(Boolean))
+const requiresExplicitChannel = hostId => daemonHosts.has(hostId) || /^(?:daemon|feishu|scheduler|cron|bot|group)(?:[-_]|$)/i.test(hostId)
 
-function requestPrivacy(req, params, body = {}) {
+function requestPrivacy(req, params, body = {}, hostId) {
   const context = {}
   for (const [key, aliases, header] of privacyFields) {
     const values = [...(req.headersDistinct[header] || [])]
@@ -154,7 +156,7 @@ function requestPrivacy(req, params, body = {}) {
       if (!(key in context) || !policy.allowed) context[key] = value
     }
   }
-  return { context, policy: enforcePrivacyPolicy(context) }
+  return { context, policy: enforcePrivacyPolicy(context, { requireExplicitChannel: requiresExplicitChannel(hostId) }) }
 }
 
 function sendJson(res, status, body) {
@@ -212,7 +214,9 @@ function createServer(hostId = DEFAULT_HOST) {
       sources: z.array(z.enum(['mneme', 'claude_md', 'codex_md'])).optional(),
     },
     async ({ channel_context, caller_role, ...opts }) => {
-      const result = await federatedPersonalRecall({ ...opts, channelContext: channel_context, callerRole: caller_role })
+      const context = { namespace: opts.namespace, channelContext: channel_context, callerRole: caller_role }
+      const policy = enforcePrivacyPolicy(context, { requireExplicitChannel: requiresExplicitChannel(hostId) })
+      const result = policy.allowed ? await federatedPersonalRecall({ ...opts, ...context }) : blockedPersonalResult(policy)
       return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] }
     },
   )
@@ -671,7 +675,7 @@ if (useHttp) {
       }
       const auth = resolveHost(req.headers.authorization, HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
       if (!auth.ok) return send(401, { error: `Unauthorized: ${auth.reason}` })
-      const { policy } = requestPrivacy(req, requestUrl.searchParams)
+      const { policy } = requestPrivacy(req, requestUrl.searchParams, {}, auth.host)
       if (!policy.allowed) return send(policy.status, blockedPersonalResult(policy))
       let key
       if (route !== '/locations') {
@@ -740,7 +744,7 @@ if (useHttp) {
         let p
         try { p = JSON.parse(body || '{}') } catch { return sendJson(res, 400, { error: 'invalid_json' }) }
         if (!p || typeof p !== 'object' || Array.isArray(p)) return sendJson(res, 400, { error: 'invalid_json' })
-        const { context, policy } = requestPrivacy(req, requestUrl.searchParams, p)
+        const { context, policy } = requestPrivacy(req, requestUrl.searchParams, p, auth.host)
         if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
         try {
           if (typeof p.query !== 'string') {
@@ -796,6 +800,8 @@ if (useHttp) {
           return
         }
 
+        // The federated tool checks its own channel argument. The transport
+        // must also accept initialization and discovery without that argument.
         const { policy } = requestPrivacy(req, requestUrl.searchParams)
         if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
 
@@ -806,11 +812,11 @@ if (useHttp) {
           // A session's host is bound at creation and every write on it is stamped
           // with that host. If a later request on the same session presents a token
           // mapping to a different host, the binding and the evidence disagree —
-          // exactly the case channel-derived provenance exists to prevent. Reject
-          // under enforce; keep the binding but say so loudly otherwise, because
-          // the silent version is provenance drifting with no signal at all.
-          if (auth.authed && entry.host !== auth.host) {
-            if (AUTH_MODE === 'enforce') {
+          // exactly the case channel-derived provenance exists to prevent.
+          // A daemon must never inherit another host's privacy defaults.
+          const daemon = requiresExplicitChannel(auth.host)
+          if (entry.host !== auth.host && (auth.authed || daemon)) {
+            if (AUTH_MODE === 'enforce' || daemon) {
               res.writeHead(401, { 'Content-Type': 'text/plain' })
               res.end(`Unauthorized: session bound to host '${entry.host}', token maps to '${auth.host}'`)
               return
@@ -824,11 +830,12 @@ if (useHttp) {
           // Note: a single McpServer instance shared across multiple transports
           // is unsafe for tool registry (SDK design), so each session gets a new
           // server with the same tools registered.
-          const newServer = createServer(auth.host || DEFAULT_HOST)
+          const host = auth.host || DEFAULT_HOST
+          const newServer = createServer(host)
           const newTransport = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => randomUUID(),
             onsessioninitialized: (newSessionId) => {
-              sessions.set(newSessionId, { transport: newTransport, server: newServer, lastUsed: Date.now() })
+              sessions.set(newSessionId, { transport: newTransport, server: newServer, host, lastUsed: Date.now() })
               console.error(`[mneme] session opened: ${newSessionId.slice(0, 8)} (total=${sessions.size})`)
             },
             onsessionclosed: (closedSessionId) => {
@@ -837,7 +844,7 @@ if (useHttp) {
             },
           })
           await newServer.connect(newTransport)
-          entry = { transport: newTransport, server: newServer, lastUsed: Date.now() }
+          entry = { transport: newTransport, server: newServer, host, lastUsed: Date.now() }
         }
         await entry.transport.handleRequest(req, res)
       } catch (e) {

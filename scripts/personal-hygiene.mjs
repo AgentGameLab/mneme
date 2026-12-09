@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import Database from 'better-sqlite3'
 import { resolveDbPath } from '../index.mjs'
+import { loadMnemeEnv } from '../mneme-env.mjs'
 import { applyMetaGate } from '../meta-gate.mjs'
 import { detectContradictions, readFederatedMarkdown } from '../lib/personal-federation.mjs'
 
@@ -25,11 +26,10 @@ function fileStamp(path) {
   }
 }
 
-function readInspectionDb(dbPath, inspect) {
+function readInspectionDb(source, inspect) {
   // SQLite may create or update WAL/SHM even on a read-only connection. Open a
   // private copy with the committed WAL frames, and reject copies made during
   // a concurrent checkpoint/write. The original DB and sidecars are only read.
-  const source = realpathSync(dbPath)
   const directory = mkdtempSync(join(tmpdir(), 'mneme-hygiene-snapshot-'))
   const snapshot = join(directory, 'inspection.db')
   const copiedSuffixes = ['', '-wal', '-journal']
@@ -123,16 +123,23 @@ function findNearDuplicates(rows) {
 }
 
 export function runPersonalHygiene({
-  dbPath = resolveDbPath(), dryRun = true, staleMetaDays = 30, curationThreshold = 5,
+  dbPath, dryRun = true, staleMetaDays = 30, curationThreshold = 5,
   nowMs = Date.now(), pathExistsFn = existsSync,
-  claudeMemoryDirs, claudeProjectsRoot, codexMemoryDirs, env, home,
+  claudeMemoryDirs, claudeProjectsRoot, codexMemoryDirs, env = process.env, home,
 } = {}) {
   const start = performance.now()
   const apply = dryRun === false
+  env = { ...env }
+  loadMnemeEnv(env)
+  const configuredDbPath = [dbPath, env.TOKENMEM_DB_PATH, env.MNEME_DB_PATH].find(path => path?.trim())
+  if (apply && !configuredDbPath) {
+    throw new Error('--apply requires --db <path> or TOKENMEM_DB_PATH / MNEME_DB_PATH.')
+  }
   if (!Number.isFinite(staleMetaDays) || staleMetaDays < 0 || !Number.isSafeInteger(curationThreshold) || curationThreshold < 1) {
     throw new Error('Expected non-negative stale-meta-days and a positive integer curation-threshold.')
   }
-  const { memories, locations } = readInspectionDb(dbPath, db => ({
+  const realDbPath = realpathSync(configuredDbPath || resolveDbPath(env))
+  const { memories, locations } = readInspectionDb(realDbPath, db => ({
     memories: db.prepare(`SELECT rowid, id, content, summary, memory_level, created_at, updated_at,
         access_count, is_anchor, is_pinned FROM memories WHERE ${ACTIVE} ORDER BY rowid`).all(),
     locations: db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'locations'").get()
@@ -162,7 +169,7 @@ export function runPersonalHygiene({
 
   let demotedCount = 0
   if (apply && demotions.length) {
-    const db = new Database(dbPath, { fileMustExist: true, timeout: 5000 })
+    const db = new Database(realDbPath, { fileMustExist: true, timeout: 5000 })
     try {
       const update = db.prepare(`UPDATE memories SET memory_level = 'semi_abstract', updated_at = @nowMs
         WHERE rowid = @rowid AND id = @id AND ${ACTIVE} AND ${UNPROTECTED_META}
@@ -180,7 +187,7 @@ export function runPersonalHygiene({
   if (curationQueueSize >= curationThreshold) curationReasons.push('curation_threshold_reached')
   if (brokenLocations.length) curationReasons.push('broken_locations')
   return {
-    ok: true, dryRun: !apply, tookMs: performance.now() - start, llmCalls: 0,
+    ok: true, dbPath: realDbPath, dryRun: !apply, tookMs: performance.now() - start, llmCalls: 0,
     scannedMemories: memories.length, metaKnowledgeTotal,
     metaDemotionCandidates: demotions.map(({ row, reason }) => ({ rowid: row.rowid, reason })),
     demotedCount, brokenLocations, nearDuplicates, nearDuplicateMs, contradictions,
@@ -206,6 +213,7 @@ export function runHygieneCli(args) {
     const mode = report.dryRun ? 'dry run' : 'apply'
     process.stdout.write([
       `Personal hygiene (${mode}) scanned ${report.scannedMemories} memories in ${report.tookMs.toFixed(1)} ms with 0 LLM calls.`,
+      `dbPath: ${report.dbPath}`,
       `${report.metaDemotionCandidates.length} demotion candidates, ${report.demotedCount} demoted.`,
       `${report.brokenLocations.length} broken locations, ${report.nearDuplicates.length} duplicate pairs, ${report.contradictions.length} contradictions.`,
       `Curation needed: ${report.needsLlmCuration ? report.curationReasons.join(', ') : 'no'}`,

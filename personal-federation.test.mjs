@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import test from 'node:test'
@@ -124,10 +124,15 @@ test('contradictions require a shared subject and matching polarity category', (
 test('warm HTTP and MCP enforce privacy and return registered locations for the owner', async t => {
   const { root, claude, codex } = fixtures(t)
   const dbPath = join(root, 'main.db')
+  const convDbPath = join(root, 'conversations.db')
+  const ownerAuth = { Authorization: 'Bearer tok-owner' }
+  const daemonAuth = { Authorization: 'Bearer tok-d' }
   const child = spawn(process.execPath, [serverPath, '--transport=http', '--port=0'], {
     env: {
-      ...process.env, HOME: root, USERPROFILE: root, TOKENMEM_DB_PATH: dbPath, TOKENMEM_CONV_DB_PATH: join(root, 'conversations.db'),
-      MNEME_CLAUDE_MEMORY_DIRS: claude, MNEME_CODEX_MEMORY_DIRS: codex, MNEME_AUTH: 'off', EMBEDDING_API_KEY: '',
+      ...process.env, HOME: root, USERPROFILE: root, TOKENMEM_DB_PATH: dbPath, TOKENMEM_CONV_DB_PATH: convDbPath,
+      MNEME_CLAUDE_MEMORY_DIRS: claude, MNEME_CODEX_MEMORY_DIRS: codex, MNEME_AUTH: 'enforce', EMBEDDING_API_KEY: '',
+      MNEME_ENV_FILE: join(root, '.env.local'), MNEME_HOST_TOKENS: 'owner=tok-owner,daemon=tok-d,worker=tok-w',
+      MNEME_DAEMON_HOSTS: 'worker, custom-worker',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
@@ -159,7 +164,7 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
     const request = async (path, body, headers = {}) => {
       const start = performance.now()
       const response = await fetch(`${base}${path}`, {
-        method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...headers },
+        method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...ownerAuth, ...headers },
         body: body && JSON.stringify(body), signal: AbortSignal.timeout(8_000),
       })
       return [response.status, await response.json(), performance.now() - start]
@@ -168,6 +173,23 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
     const warm = await request('/federated-recall', { query: canary })
     assert.deepEqual(new Set(warm[1].hits.map(hit => hit.source)), new Set(['codex_md', 'mneme']))
     assert.equal(access(), 0)
+    const daemonRoutes = [
+      ['/recall', { query: 'open orchidvault' }],
+      ['/federated-recall', { query: 'open orchidvault' }],
+      ['/path?q=orchidvault', undefined],
+    ]
+    for (const [route, body] of daemonRoutes) {
+      const [status, result] = await request(route, body, daemonAuth)
+      assert.equal(status, 403)
+      assertBlocked(result, 403)
+      assert.equal(result.reason, 'daemon_host_requires_explicit_context')
+      const [teamStatus, team] = await request(route, body, { ...daemonAuth, 'X-Memory-Namespace': 'team' })
+      assert.equal(teamStatus, 200)
+      assertBlocked(team, 200)
+    }
+    const [workerStatus, worker] = await request('/path?q=orchidvault', undefined, { Authorization: 'Bearer tok-w' })
+    assert.equal(workerStatus, 403)
+    assert.equal(worker.reason, 'daemon_host_requires_explicit_context')
     const denied = []
     for (const route of ['/federated-recall', '/recall']) {
       for (const [body, headers, expected] of [
@@ -195,6 +217,13 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
       }
     }
     assert.equal(access(), 0)
+    for (const [route, body] of daemonRoutes) {
+      const [status, result] = await request(route, body, {
+        ...daemonAuth, 'X-Channel-Context': 'dm_owner', 'X-Caller-Role': 'owner',
+      })
+      assert.equal(status, 200)
+      assert.equal((result.location || result.locations?.[0])?.name, location.name)
+    }
     const matched = await federatedPersonalRecall({
       query: 'open orchidvault', sources: ['mneme'], mnemeRecallFn: () => [], locationsFn: () => [location],
     })
@@ -215,17 +244,24 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
     assert.equal((await request('/path/orchidvault'))[1].location.name, location.name)
     t.diagnostic(`HTTP ${denied.length} privacy denials median ${median(denied).toFixed(3)} ms, warm location median ${median(timings).toFixed(3)} ms, direct match ${matched.stats.locationMatchMs.toFixed(3)} ms`)
 
-    const transport = new StreamableHTTPClientTransport(new URL('/mcp', base))
+    const transport = new StreamableHTTPClientTransport(new URL('/mcp', base), { requestInit: { headers: daemonAuth } })
     const client = new Client({ name: 'federation-test', version: '1.0.0' })
     await client.connect(transport)
     try {
       const name = 'recall_personal_federated'
       assert.ok((await client.listTools()).tools.some(tool => tool.name === name))
+      const missing = await client.callTool({ name, arguments: { query: canary } })
+      assertBlocked(missing.structuredContent, 403)
+      assert.equal(missing.structuredContent.reason, 'daemon_host_requires_explicit_context')
+      const team = await client.callTool({ name, arguments: { query: canary, namespace: 'team' } })
+      assertBlocked(team.structuredContent, 200)
       const blocked = await client.callTool({ name, arguments: { query: canary, channel_context: 'group_chat' } })
       assertBlocked(JSON.parse(blocked.content[0].text), 403)
       const allowed = await client.callTool({ name, arguments: { query: canary, sources: ['codex_md'], channel_context: 'dm_owner' } })
       assert.equal(allowed.structuredContent.hits[0].source, 'codex_md')
     } finally { await client.close() }
+    // Personal recall does not need to open the cold conversation store.
+    assert.equal(existsSync(convDbPath), false)
   } finally {
     child.kill()
     await closed
