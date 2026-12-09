@@ -71,7 +71,7 @@ try {
 // opened the fallback DB. With more than one tenant per machine that means
 // writes land in the wrong store. getDb() first runs inside initMemory(), after
 // the host's env is ready.
-export const resolveDbPath = () => process.env.TOKENMEM_DB_PATH
+export const resolveDbPath = (env = process.env) => env.TOKENMEM_DB_PATH
   || (existsSync(resolve(__dirname, 'engram.db'))
         ? resolve(__dirname, 'engram.db')
         : resolve(__dirname, 'tokenmem.db'))
@@ -112,9 +112,9 @@ function getDb() {
   return _db
 }
 
-function openWritableDb(path) {
+function openWritableDb(path, fileMustExist = false) {
   const Database = require('better-sqlite3')
-  const db = new Database(path)
+  const db = new Database(path, { fileMustExist })
   try {
     db.pragma('busy_timeout = 5000')
     db.pragma('journal_mode = WAL')
@@ -183,6 +183,7 @@ export function resolveConvDbPath() {
 }
 
 const conversationSchemaPattern = /CREATE TABLE IF NOT EXISTS conversations \([\s\S]*?(?=-- ── 3\. Goal Tracking Table)/
+const missingColdDb = 'cold conversation DB is missing; restore conversations.db or set TOKENMEM_CONV_DB_PATH'
 const conversationTriggers = `
   DROP TRIGGER IF EXISTS trg_conv_fts_insert;
   DROP TRIGGER IF EXISTS trg_conv_fts_delete;
@@ -196,6 +197,8 @@ export function ensureConversationSchema(db, schema = readFileSync(SCHEMA_PATH, 
   let ddl = schema.match(conversationSchemaPattern)[0]
   if (simple) ddl = ddl.replace("tokenize='unicode61'", "tokenize='simple 0'")
   db.transaction(() => {
+    // The external split may have committed while this connection waited for the write lock.
+    if (hasTable(db, 'conversation_split_complete')) throw new Error(missingColdDb)
     if (fts) db.exec(conversationTriggers + 'DROP TABLE conversations_fts;')
     db.exec(ddl)
     db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')")
@@ -203,17 +206,20 @@ export function ensureConversationSchema(db, schema = readFileSync(SCHEMA_PATH, 
 }
 
 function getConvDb({ tokenizer = false } = {}) {
+  if (_convDb && _convDb === _db && hasTable(_db, 'conversation_split_complete')) _convDb = null
   if (_convDb) {
     if (tokenizer) ensureSimpleExtension(_convDb)
     return _convDb
   }
   const path = resolveConvDbPath()
   const main = getDb()
-  const db = resolve(path) === resolve(main.name) ? main : openWritableDb(path)
+  const useMain = resolve(path) === resolve(main.name)
+  const splitComplete = hasTable(main, 'conversation_split_complete')
+  if (splitComplete && (useMain || !existsSync(path))) {
+    throw new Error(missingColdDb)
+  }
+  const db = useMain ? main : openWritableDb(path, splitComplete)
   try {
-    if (db === main && hasTable(main, 'conversation_split_complete')) {
-      throw new Error('cold conversation DB is missing; restore conversations.db or set TOKENMEM_CONV_DB_PATH')
-    }
     if (tokenizer) ensureSimpleExtension(db)
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'conversations_fts'").get()) {
       ensureConversationSchema(db)

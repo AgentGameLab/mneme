@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveDbPath } from '../index.mjs'
+import { loadMnemeEnv } from '../mneme-env.mjs'
 
 const server = fileURLToPath(new URL('../mcp-server.mjs', import.meta.url))
 let stopping = false
@@ -45,9 +46,9 @@ async function waitForDirectory(directory, timeout) {
   }
 }
 
-async function supervise(port, dbPath, timeout) {
+async function supervise(port, dbPathOverride, timeout) {
   const active = spawn(process.execPath, [server, '--transport=http', `--port=${port}`], {
-    env: { ...process.env, TOKENMEM_DB_PATH: dbPath },
+    env: dbPathOverride === undefined ? process.env : { ...process.env, TOKENMEM_DB_PATH: dbPathOverride },
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'], windowsHide: true,
   })
   child = active
@@ -114,10 +115,13 @@ try {
   const waitTimeout = number('wait-timeout-ms', 0)
   const healthTimeout = number('health-timeout-ms', 1)
   const restarts = number('max-restarts', 0)
-  const dbPath = resolve(values['db-path'] || resolveDbPath())
+  const env = { ...process.env }
+  loadMnemeEnv(env)
+  const dbPathOverride = values['db-path'] === undefined ? undefined : resolve(values['db-path'])
+  const dbPath = dbPathOverride ?? resolve(resolveDbPath(env))
   await waitForDirectory(dirname(dbPath), waitTimeout)
   for (let attempt = 0; !stopping && attempt <= restarts; attempt++) {
-    process.exitCode = await supervise(port, dbPath, healthTimeout)
+    process.exitCode = await supervise(port, dbPathOverride, healthTimeout)
     if (process.exitCode === 0 || stopping || attempt === restarts) break
     await delay(Math.min(250 * 2 ** attempt, 2000))
   }

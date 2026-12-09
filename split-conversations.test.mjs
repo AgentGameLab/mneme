@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,10 +19,11 @@ process.env.TOKENMEM_DB_PATH = main
 process.env.TOKENMEM_CONV_DB_PATH = ''
 process.env.EMBEDDING_API_KEY = ''
 
-function run(...flags) {
-  const args = [splitScript, '--source', main, '--target-dir', root, ...flags]
+function runSplit(source, ...flags) {
+  const args = [splitScript, '--source', source, '--target-dir', root, ...flags]
   return spawnSync(process.execPath, args, { encoding: 'utf8', env: process.env, timeout: 30000 })
 }
+const run = (...flags) => runSplit(main, ...flags)
 
 const count = (path, table) => {
   const db = new Database(path, { readonly: true })
@@ -33,6 +34,11 @@ const count = (path, table) => {
   } finally { db.close() }
 }
 const digest = () => createHash('sha256').update(readFileSync(main)).digest('hex')
+const hasConversations = path => {
+  const db = new Database(path, { readonly: true })
+  try { return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'conversations' AND type = 'table'").get() }
+  finally { db.close() }
+}
 
 try {
   initMemory()
@@ -79,11 +85,14 @@ try {
   for (const suffix of ['', '-wal', '-shm']) rmSync(cold + suffix, { force: true })
   console.log(`split conflicting target: exit=${invalid.status}, source rows preserved=${rows}`)
 
+  const retrySource = join(root, 'retry-source.db')
+  copyFileSync(main, retrySource)
+  // Keep the in-process main connection cached while the migration runs in another process.
+  assert.equal(getMemoryStats().conversationsDbSeparate, false)
   const applied = run('--apply', '--vacuum')
   assert.equal(applied.status, 0, applied.stderr)
   const report = JSON.parse(applied.stdout)
   assert.equal(report.ftsSamples, 2)
-  assert.equal(count(main, 'conversations'), 0)
   assert.equal(count(main, 'memories'), 1)
   assert.equal(count(cold, 'conversations'), rows)
   assert.ok(statSync(main).size < before / 2)
@@ -92,17 +101,41 @@ try {
   assert.equal(repeated.status, 0, repeated.stderr)
   assert.equal(JSON.parse(repeated.stdout).alreadySplit, true)
 
-  initMemory()
-  assert.deepEqual(searchConversations('observatory', { chatId: 'dialogue', contextWindow: 1 }), english)
-  assert.deepEqual(searchConversations('光谱分析', { chatId: 'dialogue', contextWindow: 1 }), chinese)
+  const postSplit = {
+    platform: 'test', chatId: 'other-chat', messageId: 'post-split', fromId: 'user', content: 'New observatory turn',
+  }
+  assert.equal(recordConversation(postSplit), String(rows + 1))
+  assert.equal(hasConversations(main), false)
+  assert.equal(count(cold, 'conversations'), rows + 1)
+  // BM25 scores can change when the corpus grows, even for hits in the original chat.
+  const messages = results => results.map(result => result.messages)
+  assert.deepEqual(messages(searchConversations('observatory', { chatId: 'dialogue', contextWindow: 1 })), messages(english))
+  assert.deepEqual(messages(searchConversations('光谱分析', { chatId: 'dialogue', contextWindow: 1 })), messages(chinese))
   assert.deepEqual(getRecentConversations('dialogue', 3), recent)
   assert.equal(getMemoryStats().conversationsDbSeparate, true)
-  assert.equal(getMemoryStats().conversations, rows)
-  assert.equal(recordConversation({
-    platform: 'test', chatId: 'dialogue', messageId: 'post-split', fromId: 'user', content: 'New post-split turn',
-  }), String(rows + 1))
-  assert.equal(count(main, 'conversations'), 0)
-  console.log('post-split: English, Chinese, recent results and new writes verified')
+  assert.equal(getMemoryStats().conversations, rows + 1)
+  console.log('B3: cached main connection switched to the cold DB and preserved existing search results')
+  closeMemory()
+  process.env.TOKENMEM_DB_PATH = retrySource
+  process.env.TOKENMEM_CONV_DB_PATH = retrySource
+  assert.equal(getMemoryStats().conversationsDbSeparate, false)
+  process.env.TOKENMEM_CONV_DB_PATH = ''
+  const retried = runSplit(retrySource, '--apply')
+  assert.equal(retried.status, 0, retried.stderr)
+  assert.equal(JSON.parse(retried.stdout).rows, rows)
+  assert.equal(count(cold, 'conversations'), rows + 1)
+  const heldCold = join(root, 'held-cold.db')
+  renameSync(cold, heldCold)
+  try {
+    assert.throws(() => recordConversation({ ...postSplit, messageId: 'missing-cold' }), /cold conversation DB is missing;/)
+    assert.equal(existsSync(cold), false)
+    assert.equal(hasConversations(retrySource), false)
+  } finally {
+    renameSync(heldCold, cold)
+  }
+  assert.match(JSON.stringify(getRecentConversations(postSplit.chatId, 1)), /New observatory turn/)
+  console.log('B3 retry: source rows verified and the extra matching cold row preserved')
+  console.log('B3 missing cold DB: cached main connection rejected the write and recreated neither DB nor table')
 } finally {
   closeMemory()
   rmSync(root, { recursive: true, force: true, maxRetries: 3 })

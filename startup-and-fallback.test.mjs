@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -66,6 +66,45 @@ try {
   assert.deepEqual(await exit, [0, null])
   await assert.rejects(fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) }))
   console.log(`supervisor: directory appeared after 250 ms, /health 200 in ${readinessMs.toFixed(2)} ms, graceful exit=0`)
+
+  const envDirectory = join(root, 'env-configured')
+  const envDb = join(envDirectory, 'main.db')
+  const envFile = join(root, '.env.local')
+  writeFileSync(envFile, `TOKENMEM_DB_PATH=${envDb}\n`, 'utf8')
+  const stagedDirectory = join(root, 'env-fixture')
+  mkdirSync(stagedDirectory)
+  process.env.TOKENMEM_DB_PATH = join(stagedDirectory, 'main.db')
+  try {
+    initMemory()
+    assert.ok(storeMemory({ content: 'heliotrope database fixture marker', importance: 9 }))
+  } finally {
+    closeMemory()
+    process.env.TOKENMEM_DB_PATH = db
+  }
+  const env = { ...process.env, MNEME_ENV_FILE: envFile, MNEME_AUTH: 'off' }
+  delete env.TOKENMEM_DB_PATH
+  stderr = ''
+  supervisor = spawn(process.execPath, [starter, '--port', String(port), '--wait-timeout-ms', '5000'], {
+    env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true,
+  })
+  supervisor.stderr.on('data', chunk => stderr += chunk)
+  await delay(250)
+  assert.equal(supervisor.exitCode, null, stderr)
+  assert.doesNotMatch(stderr, /healthy on port/)
+  renameSync(stagedDirectory, envDirectory)
+  const envDeadline = performance.now() + 16_000
+  while (performance.now() < envDeadline && !/healthy on port/.test(stderr) && supervisor.exitCode === null) await delay(25)
+  assert.match(stderr, /healthy on port/)
+  const recalled = await fetch(`http://127.0.0.1:${port}/recall`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: 'heliotrope database fixture marker' }), signal: AbortSignal.timeout(2000),
+  })
+  assert.equal(recalled.status, 200, stderr)
+  assert.match(JSON.stringify((await recalled.json()).hits), /heliotrope database fixture marker/)
+  const envExit = once(supervisor, 'exit')
+  supervisor.send({ type: 'shutdown' })
+  assert.deepEqual(await envExit, [0, null])
+  console.log('B1: supervisor waited for the env-file DB directory and /recall served its seeded row')
 
   const absent = call([starter, '--port', String(port), '--db-path', join(root, 'never', 'main.db'),
     '--wait-timeout-ms', '130'])

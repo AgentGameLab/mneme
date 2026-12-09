@@ -413,7 +413,19 @@ function check(label, cond, detail = '') {
     !!entry && entry.total >= 250 && entry.silent_days >= 19 && !!entry.last_write_at,
     JSON.stringify(entry))
 
-  db.exec('DROP TABLE recall_log')
+  db.exec(`DELETE FROM recall_log;
+    CREATE TABLE recall_traces (source TEXT, mode TEXT, kept_ids TEXT, started_at INTEGER, duration_ms INTEGER)`)
+  const now = Date.now()
+  ins.run(now - 30 * 86400_000, 'legacy', 'historical query', '[1]', 1, 10, 'strict', 1)
+  check('(d) empty traces fall back to stalled legacy history',
+    detectBlindspot(db).instrumentation_stalled === true)
+  db.prepare("INSERT INTO recall_traces VALUES ('live', 'fts', '[1]', ?, 10)").run(now)
+  const both = detectBlindspot(db, { sourceStallMinHistory: 1 })
+  check('(d) B2: fresh traces supersede stalled legacy history',
+    both.telemetry_source === 'recall_traces' && both.instrumentation_stalled === false
+      && both.total_calls === 1 && both.stalled_sources.length === 0, JSON.stringify(both))
+
+  db.exec('DROP TABLE recall_log; DROP TABLE recall_traces')
   db.close()
 }
 

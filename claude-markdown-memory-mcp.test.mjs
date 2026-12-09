@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
-const serverPath = resolve('mcp-server.mjs')
+const serverPath = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
 
 test('recall_claude_memory is a bounded read-only stdio MCP tool', async () => {
   const root = mkdtempSync(join(tmpdir(), 'mneme-claude-mcp-'))

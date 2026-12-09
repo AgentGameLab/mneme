@@ -337,9 +337,11 @@ function hasTable(db, table) {
 }
 
 function recallTelemetrySource(db) {
+  const traces = hasTable(db, 'recall_traces')
+  if (traces && db.prepare('SELECT 1 FROM recall_traces LIMIT 1').get()) return 'recall_traces'
   const legacy = hasTable(db, 'recall_log')
   if (legacy && db.prepare('SELECT 1 FROM recall_log LIMIT 1').get()) return 'recall_log'
-  if (hasTable(db, 'recall_traces')) return 'recall_traces'
+  if (traces) return 'recall_traces'
   return legacy ? 'recall_log' : null
 }
 

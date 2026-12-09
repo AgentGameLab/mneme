@@ -20,7 +20,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod'
 import http from 'node:http'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -52,6 +52,7 @@ import { migrateVectorsToBlob } from './index.mjs'   // Migration 013 background
 import { parseHostTokens, resolveAuthMode, resolveHost } from './auth.mjs'
 import { repairTagLeak } from './tag-leak-repair.mjs'
 import { recallClaudeMarkdownMemory } from './lib/claude-markdown-memory.mjs'
+import { loadMnemeEnv } from './mneme-env.mjs'
 
 // ── Load .env.local BEFORE initMemory() ────────────────────────────────
 // The MCP server is often spawned by a supervisor (watchdog / launcher) that
@@ -59,23 +60,7 @@ import { recallClaudeMarkdownMemory } from './lib/claude-markdown-memory.mjs'
 // EMBEDDING_API_* and any other config-file secrets reach initMemory() —
 // without this, embeddings silently fall back to FTS5-only.
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const envPath = resolve(__dirname, '..', '.env.local')
-if (existsSync(envPath)) {
-  readFileSync(envPath, 'utf-8').split('\n').forEach(line => {
-    const m = line.match(/^([A-Z_][A-Z0-9_]*)=(.*?)\r?$/)
-    // Existing env wins — launcher-set values still override the file.
-    if (m && process.env[m[1]] === undefined) {
-      process.env[m[1]] = m[2].trim()
-    } else if (m && m[2].trim() === '' && !['TOKENMEM_DB_PATH', 'TOKENMEM_CONV_DB_PATH'].includes(m[1])) {
-      // ...except an explicitly empty value, which CLEARS the variable. Without
-      // this, `MNEME_QUARANTINE_HOSTS=` cannot turn quarantine back off once
-      // something upstream has set it — the file says off, the env says on, and
-      // writes keep landing in a table recall never reads. "Existing env wins"
-      // is right for supplying a value and wrong for withdrawing one.
-      delete process.env[m[1]]
-    }
-  })
-}
+loadMnemeEnv()
 
 // Initialize memory system once at startup
 initMemory()

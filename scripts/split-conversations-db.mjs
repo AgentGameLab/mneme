@@ -62,11 +62,13 @@ function verifySearch(source, target) {
   const query = db => db.prepare('SELECT rowid FROM conversations_fts WHERE conversations_fts MATCH ? ORDER BY rowid').pluck().safeIntegers()
   const sourceSearch = query(source)
   const targetSearch = query(target)
+  const sourceRow = source.prepare('SELECT 1 FROM conversations WHERE rowid = ?')
   const terms = [first, last].map(content => content.match(/[\p{L}\p{N}_]+/u)?.[0] || 'mnemeftscheck')
   if (terms[0] === terms[1]) terms[1] += ' mnemeftscheck'
   for (const term of terms) {
     const match = `"${term.replaceAll('"', '""')}"`
-    if (!isDeepStrictEqual(sourceSearch.all(match), targetSearch.all(match))) {
+    const copiedMatches = targetSearch.all(match).filter(rowid => sourceRow.get(rowid))
+    if (!isDeepStrictEqual(sourceSearch.all(match), copiedMatches)) {
       throw new Error('source and target FTS sample results differ')
     }
   }
@@ -74,7 +76,7 @@ function verifySearch(source, target) {
 }
 
 function split(source, target, publish) {
-  const total = source.prepare('SELECT COUNT(*) FROM conversations').pluck().get()
+  const total = hasTable(source, 'conversations') ? source.prepare('SELECT COUNT(*) FROM conversations').pluck().get() : 0
   if (!total && hasTable(source, 'conversation_split_complete')) {
     integrity(target, 'cold DB')
     return { rows: target.prepare('SELECT COUNT(*) FROM conversations').pluck().get(), alreadySplit: true }
@@ -95,8 +97,8 @@ function split(source, target, publish) {
         }
       }
     })
-    if (target.prepare('SELECT COUNT(*) FROM conversations').pluck().get() !== total) {
-      throw new Error('source and target conversation row counts differ')
+    if (target.prepare('SELECT COUNT(*) FROM conversations').pluck().get() < total) {
+      throw new Error('target has fewer conversation rows than source')
     }
     target.exec(`
       INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild');
@@ -113,7 +115,7 @@ function split(source, target, publish) {
     DROP TRIGGER IF EXISTS trg_conv_fts_update;
     DROP TRIGGER IF EXISTS trg_conv_fts_delete;
     DROP TABLE IF EXISTS conversations_fts;
-    DELETE FROM conversations;
+    DROP TABLE IF EXISTS conversations;
     CREATE TABLE IF NOT EXISTS conversation_split_complete (completed_at INTEGER NOT NULL);
     INSERT INTO conversation_split_complete VALUES (unixepoch() * 1000);
   `)
@@ -146,13 +148,15 @@ function run() {
     ensureSimpleExtension(source)
     if (hasTable(source, 'memories_vec')) ensureVecExtension(source)
     integrity(source, 'source DB')
-    if (!hasTable(source, 'conversations')) throw new Error('source has no conversations table')
-    const count = source.prepare('SELECT COUNT(*) FROM conversations').pluck().get()
+    const hasConversations = hasTable(source, 'conversations')
+    const splitComplete = hasTable(source, 'conversation_split_complete')
+    if (!hasConversations && !splitComplete) throw new Error('source has no conversations table')
     if (!values.apply) {
+      const count = hasConversations ? source.prepare('SELECT COUNT(*) FROM conversations').pluck().get() : 0
       return { dryRun: true, rows: count, source: sourcePath, target: targetPath, sourceIntegrity: 'ok' }
     }
     // Run offline. The immediate transaction forbids source writers during the copy.
-    if (hasTable(source, 'conversation_split_complete') && !existsSync(targetPath)) {
+    if (splitComplete && !existsSync(targetPath)) {
       throw new Error('source was already split and the cold DB is missing')
     }
     mkdirSync(targetDir, { recursive: true })
@@ -163,11 +167,6 @@ function run() {
     target = new Database(stagedPath || targetPath)
     target.pragma('journal_mode = WAL')
     ensureConversationSchema(target)
-    const originalFts = source.prepare(`
-      SELECT sql FROM sqlite_schema WHERE name = 'conversations_fts'
-        OR name IN ('trg_conv_fts_insert', 'trg_conv_fts_update', 'trg_conv_fts_delete')
-      ORDER BY type = 'trigger'
-    `).pluck().all()
     const publish = () => {
       if (!stagedPath) return
       const checkpoint = target.pragma('wal_checkpoint(TRUNCATE)')[0]
@@ -183,16 +182,7 @@ function run() {
       try {
         source.exec('VACUUM')
       } catch (error) {
-        if (!result.alreadySplit) {
-          source.transaction(() => {
-            const insert = insertConversations(source)
-            conversationBatches(target, rows => { for (const row of rows) insert(row) })
-            for (const ddl of originalFts) source.exec(ddl)
-            if (originalFts.length) source.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')")
-            source.exec('DROP TABLE conversation_split_complete')
-          }).immediate()
-        }
-        throw error
+        throw new Error(`split committed; VACUUM failed and can be retried: ${error.message}`, { cause: error })
       }
     }
     source.pragma('wal_checkpoint(TRUNCATE)')
