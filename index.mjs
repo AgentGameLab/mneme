@@ -18,8 +18,8 @@
 // Data file: tokenmem.db (configurable via TOKENMEM_DB_PATH env var)
 // ============================================================
 
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { resolve, dirname } from 'node:path'
+import { readFileSync, writeFileSync, existsSync, realpathSync } from 'node:fs'
+import { resolve, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
@@ -71,7 +71,7 @@ try {
 // opened the fallback DB. With more than one tenant per machine that means
 // writes land in the wrong store. getDb() first runs inside initMemory(), after
 // the host's env is ready.
-const resolveDbPath = () => process.env.TOKENMEM_DB_PATH
+export const resolveDbPath = () => process.env.TOKENMEM_DB_PATH
   || (existsSync(resolve(__dirname, 'engram.db'))
         ? resolve(__dirname, 'engram.db')
         : resolve(__dirname, 'tokenmem.db'))
@@ -89,52 +89,140 @@ const log = (msg) => process.stderr.write(`[${new Date().toISOString()}] [Memory
 
 // ── DB Instance ─────────────────────────────────────────────
 let _db = null
+let _convDb = null
 let _embeddingConfig = null
 let _entityLlmConfig = null  // v2.5: optional OpenAI-compatible chat LLM for async entity extraction
 let _entityCache = null       // v2.5.1: cached entity list for the recall path (parsed aliases)
 let _entityCacheSig = ''       // cheap change signature (count:maxId) — refreshes cross-process
-let _simpleLoaded = false  // whether the simple extension loaded successfully
-let _vecLoaded = false     // whether the sqlite-vec extension loaded successfully
+const simpleConnections = new WeakMap()
+const jiebaConnections = new WeakMap()
+const vecConnections = new WeakMap()
+const vecTables = new WeakSet()
+export const CURRENT_SCHEMA_VERSION = 14
 const _hybridDegradeWarned = new Set()  // warn once per reason, not once per recall
 let _lastRecallTraceSweepAt = 0
 let _writesSinceRecallTraceSweep = 0
 
 /**
- * Get or create DB instance (loads optional extensions)
+ * Get or create the main connection without loading optional extensions.
  */
 function getDb() {
   if (_db) return _db
-  const Database = require('better-sqlite3')
-  _db = new Database(resolveDbPath())
-  _db.pragma('journal_mode = WAL')
-  _db.pragma('foreign_keys = ON')
-  _db.pragma('busy_timeout = 5000')  // wait 5s on concurrent writes instead of immediate error
+  _db = openWritableDb(resolveDbPath())
+  return _db
+}
 
-  // Load Chinese tokenizer extension (optional)
+function openWritableDb(path) {
+  const Database = require('better-sqlite3')
+  const db = new Database(path)
+  try {
+    db.pragma('journal_mode = WAL')
+    db.pragma('foreign_keys = ON')
+    return db
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+export function ensureSimpleExtension(db) {
+  if (simpleConnections.has(db)) return simpleConnections.get(db)
+  let loaded = false
   try {
     if (existsSync(SIMPLE_EXT_PATH + '.dll') || existsSync(SIMPLE_EXT_PATH)) {
-      _db.loadExtension(SIMPLE_EXT_PATH)
-      _db.prepare('SELECT jieba_dict(?)').run(SIMPLE_DICT_PATH)
-      _simpleLoaded = true
-      log('Chinese tokenizer extension (libsimple + jieba) loaded')
+      db.loadExtension(SIMPLE_EXT_PATH)
+      loaded = true
+      log('Chinese tokenizer extension (libsimple) loaded')
     }
   } catch (e) {
     log(`Chinese tokenizer load failed (falling back to character matching): ${e.message}`)
   }
+  simpleConnections.set(db, loaded)
+  return loaded
+}
 
-  // Load sqlite-vec vector search extension (optional)
+export function ensureVecExtension(db) {
+  if (vecConnections.has(db)) return vecConnections.get(db)
+  let loaded = false
   try {
     if (existsSync(VEC_EXT_PATH + '.dll') || existsSync(VEC_EXT_PATH)) {
-      _db.loadExtension(VEC_EXT_PATH)
-      const ver = _db.prepare('SELECT vec_version() AS v').get()?.v || 'unknown'
-      _vecLoaded = true
+      db.loadExtension(VEC_EXT_PATH)
+      const ver = db.prepare('SELECT vec_version() AS v').get()?.v || 'unknown'
+      loaded = true
       log(`sqlite-vec extension loaded (${ver})`)
     }
   } catch (e) {
     log(`sqlite-vec load failed (falling back to FTS5 only): ${e.message}`)
   }
+  vecConnections.set(db, loaded)
+  return loaded
+}
 
-  return _db
+function ensureVectorTable(db) {
+  if (vecTables.has(db)) return true
+  const dim = _embeddingConfig?.dimension
+  if (!Number.isSafeInteger(dim) || dim <= 0 || !ensureVecExtension(db)) return false
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
+    memory_rowid INTEGER PRIMARY KEY, embedding FLOAT[${dim}]
+  )`)
+  vecTables.add(db)
+  return true
+}
+
+function getMemoryWriteDb() {
+  const db = getDb()
+  ensureSimpleExtension(db)
+  return db
+}
+
+export function resolveConvDbPath() {
+  const mainPath = resolveDbPath()
+  const sibling = resolve(dirname(mainPath), 'conversations.db')
+  return process.env.TOKENMEM_CONV_DB_PATH || (existsSync(sibling) ? sibling : mainPath)
+}
+
+const conversationSchemaPattern = /CREATE TABLE IF NOT EXISTS conversations \([\s\S]*?(?=-- ── 3\. Goal Tracking Table)/
+const conversationTriggers = `
+  DROP TRIGGER IF EXISTS trg_conv_fts_insert;
+  DROP TRIGGER IF EXISTS trg_conv_fts_delete;
+  DROP TRIGGER IF EXISTS trg_conv_fts_update;
+`
+
+export function ensureConversationSchema(db, schema = readFileSync(SCHEMA_PATH, 'utf8')) {
+  const simple = ensureSimpleExtension(db)
+  const fts = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'conversations_fts'").get()
+  if (fts && (!simple || fts.sql.includes("'simple 0'"))) return
+  let ddl = schema.match(conversationSchemaPattern)[0]
+  if (simple) ddl = ddl.replace("tokenize='unicode61'", "tokenize='simple 0'")
+  db.transaction(() => {
+    if (fts) db.exec(conversationTriggers + 'DROP TABLE conversations_fts;')
+    db.exec(ddl)
+    db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')")
+  }).immediate()
+}
+
+function getConvDb({ tokenizer = false } = {}) {
+  if (_convDb) {
+    if (tokenizer) ensureSimpleExtension(_convDb)
+    return _convDb
+  }
+  const path = resolveConvDbPath()
+  const main = getDb()
+  const db = resolve(path) === resolve(main.name) ? main : openWritableDb(path)
+  try {
+    if (db === main && hasTable(main, 'conversation_split_complete')) {
+      throw new Error('cold conversation DB is missing; restore conversations.db or set TOKENMEM_CONV_DB_PATH')
+    }
+    if (tokenizer) ensureSimpleExtension(db)
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'conversations_fts'").get()) {
+      ensureConversationSchema(db)
+    }
+    _convDb = db
+    return db
+  } catch (error) {
+    if (db !== main) db.close()
+    throw error
+  }
 }
 
 // ── Initialization ──────────────────────────────────────────
@@ -144,30 +232,43 @@ function getDb() {
  */
 export function initMemory() {
   const db = getDb()
-  const schema = readFileSync(SCHEMA_PATH, 'utf-8')
-
-  // PRAGMAs must be executed outside transactions
-  const pragmaLines = schema.match(/^PRAGMA\s+[^;]+;/gm) || []
-  for (const p of pragmaLines) {
-    try { db.exec(p) } catch {}
+  configureMemory()
+  if (db.pragma('user_version', { simple: true }) >= CURRENT_SCHEMA_VERSION) return
+  // A legacy CHECK rebuild drops and recreates the same table. Disable FK
+  // actions around that transaction to preserve dependent episode rows.
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      const version = db.pragma('user_version', { simple: true })
+      if (version >= CURRENT_SCHEMA_VERSION) return
+      migrateMemorySchema(db)
+      if (version >= 13 || !db.prepare('SELECT 1 FROM memories LIMIT 1').get()) {
+        db.pragma(`user_version = ${CURRENT_SCHEMA_VERSION}`)
+      }
+    }).immediate()
+  } finally {
+    db.pragma('foreign_keys = ON')
   }
+}
 
-  // Execute remaining DDL (better-sqlite3 supports multi-statement exec)
-  const ddl = schema.replace(/^PRAGMA\s+[^;]+;\s*$/gm, '')
+function migrateMemorySchema(db) {
+  const schema = readFileSync(SCHEMA_PATH, 'utf-8')
+  const ddl = schema.replace(/^PRAGMA\s+[^;]+;\s*$/gm, '').replace(conversationSchemaPattern, '')
+  const simple = ensureSimpleExtension(db)
+  let incompleteSchema = false
   try {
     db.exec(ddl)
   } catch (e) {
-    // First run creates normally; subsequent runs may report "already exists"
-    if (!e.message.includes('already exists')) {
-      log(`Schema exec: ${e.message.slice(0, 200)}`)
-    }
+    // Older tables can lack a column used by a schema.sql index. Repeat the
+    // DDL after the incremental migrations so later statements are applied.
+    if (!e.message.includes('no such column')) throw e
+    incompleteSchema = true
   }
 
   log(`Initialized — DB at ${resolveDbPath()}`)
 
   // ── FTS migration: if simple extension loaded but FTS uses old tokenizer, rebuild ──
-  if (_simpleLoaded) {
-    try {
+  if (simple) {
       const ftsRow = db.prepare(`SELECT sql FROM sqlite_master WHERE name='memories_fts'`).get()
       const currentSql = ftsRow?.sql || ''
       const currentTokenizer = currentSql.match(/tokenize\s*=\s*'([^']+)'/)?.[1] || 'none'
@@ -177,21 +278,11 @@ export function initMemory() {
           DROP TRIGGER IF EXISTS trg_mem_fts_insert;
           DROP TRIGGER IF EXISTS trg_mem_fts_delete;
           DROP TRIGGER IF EXISTS trg_mem_fts_update;
-          DROP TRIGGER IF EXISTS trg_conv_fts_insert;
-          DROP TRIGGER IF EXISTS trg_conv_fts_delete;
-          DROP TRIGGER IF EXISTS trg_conv_fts_update;
           DROP TABLE IF EXISTS memories_fts;
-          DROP TABLE IF EXISTS conversations_fts;
 
           CREATE VIRTUAL TABLE memories_fts USING fts5(
             content, summary, tags,
             content='memories', content_rowid='rowid',
-            tokenize='simple 0'
-          );
-
-          CREATE VIRTUAL TABLE conversations_fts USING fts5(
-            content, from_name,
-            content='conversations', content_rowid='rowid',
             tokenize='simple 0'
           );
 
@@ -210,60 +301,19 @@ export function initMemory() {
             VALUES (new.rowid, new.content, new.summary, new.tags);
           END;
 
-          CREATE TRIGGER trg_conv_fts_insert AFTER INSERT ON conversations BEGIN
-            INSERT INTO conversations_fts(rowid, content, from_name)
-            VALUES (new.rowid, new.content, new.from_name);
-          END;
-          CREATE TRIGGER trg_conv_fts_delete AFTER DELETE ON conversations BEGIN
-            INSERT INTO conversations_fts(conversations_fts, rowid, content, from_name)
-            VALUES ('delete', old.rowid, old.content, old.from_name);
-          END;
-          CREATE TRIGGER trg_conv_fts_update AFTER UPDATE OF content ON conversations BEGIN
-            INSERT INTO conversations_fts(conversations_fts, rowid, content, from_name)
-            VALUES ('delete', old.rowid, old.content, old.from_name);
-            INSERT INTO conversations_fts(rowid, content, from_name)
-            VALUES (new.rowid, new.content, new.from_name);
-          END;
         `)
         // Rebuild FTS indexes with existing data
         db.exec(`INSERT INTO memories_fts(memories_fts) VALUES('rebuild')`)
-        db.exec(`INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')`)
-        const memCount = db.prepare(`SELECT COUNT(*) AS c FROM memories_fts`).get().c
-        log(`FTS migration complete, rebuilt ${memCount} memory indexes (tokenize=simple)`)
       } else {
         log(`FTS already using simple tokenizer, no migration needed`)
       }
-    } catch (e) {
-      log(`FTS migration failed (non-critical, falling back to character matching): ${e.message}`)
-    }
-  }
-
-  // Detect embedding configuration
-  if (process.env.EMBEDDING_API_BASE_URL && process.env.EMBEDDING_API_KEY) {
-    _embeddingConfig = {
-      baseUrl: process.env.EMBEDDING_API_BASE_URL,
-      apiKey: process.env.EMBEDDING_API_KEY,
-      model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small',
-      dimension: parseInt(process.env.EMBEDDING_DIMENSION || '1536', 10),
-    }
-    log(`Embedding API: ${_embeddingConfig.model} (${_embeddingConfig.dimension}d)`)
-  } else {
-    log('No embedding API — using FTS5 full-text search only')
-  }
-
-  // Detect entity-extraction LLM (v2.5, optional, OpenAI-compatible chat completions).
-  // Dormant if unset — the entity layer just stays empty and recall falls back to
-  // FTS5 + vector RRF (current behaviour). Extraction never runs on the recall hot path.
-  if (process.env.ENTITY_LLM_API_BASE_URL && process.env.ENTITY_LLM_API_KEY) {
-    _entityLlmConfig = {
-      baseUrl: process.env.ENTITY_LLM_API_BASE_URL,
-      apiKey: process.env.ENTITY_LLM_API_KEY,
-      model: process.env.ENTITY_LLM_MODEL || 'gpt-4o-mini',
-    }
-    log(`Entity LLM: ${_entityLlmConfig.model}`)
   }
 
   // ── Incremental schema migrations ───────────────────────────
+  const isDupColumn = (e) => /duplicate column name/i.test(String(e?.message || ''))
+  try {
+    db.exec('ALTER TABLE memories ADD COLUMN superseded_by TEXT')
+  } catch (e) { if (!isDupColumn(e)) throw e }
   // New columns: compressed_from, is_compressed (compression pipeline)
   try {
     db.exec(`ALTER TABLE memories ADD COLUMN compressed_from TEXT DEFAULT '[]'`)
@@ -383,7 +433,6 @@ export function initMemory() {
   // Catch narrowly: only swallow the "column already exists" case that ADD
   // COLUMN throws on a second run. Anything else (disk full, permission,
   // WAL lock) should surface loudly so the operator can act.
-  const isDupColumn = (e) => /duplicate column name/i.test(String(e?.message || ''))
   try {
     db.exec(`ALTER TABLE memories ADD COLUMN is_anchor INTEGER NOT NULL DEFAULT 0`)
     log('Migration 008: added is_anchor column')
@@ -396,36 +445,7 @@ export function initMemory() {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_mem_pinned ON memories(is_pinned) WHERE is_pinned = 1 AND deleted_at IS NULL`)
   // migration 009 (v2.8): locations table — path alias KV layer, out of the
   // memory store on purpose (exact-match, not RRF-ranked). See migrations/009.
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS locations (
-      name TEXT PRIMARY KEY,
-      path TEXT NOT NULL,
-      kind TEXT NOT NULL DEFAULT 'dir'
-        CHECK (kind IN ('dir', 'file', 'glob_root', 'executable', 'url', 'other')),
-      aliases TEXT NOT NULL DEFAULT '[]',
-      notes TEXT,
-      created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
-      updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
-    )
-  `)
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_locations_kind ON locations(kind)`)
-
-  // Vector search virtual table (sqlite-vec)
-  // Dimension determined by _embeddingConfig; skip if not available
-  if (_vecLoaded && _embeddingConfig) {
-    try {
-      const dim = _embeddingConfig.dimension
-      db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
-          memory_rowid INTEGER PRIMARY KEY,
-          embedding FLOAT[${dim}]
-        )
-      `)
-      log(`Vector table memories_vec ready (dim=${dim})`)
-    } catch (e) {
-      log(`memories_vec creation failed: ${e.message}`)
-    }
-  }
+  ensureLocationsSchema(db)
   // New table: search_misses (search miss tracking)
   try {
     db.exec(`
@@ -529,111 +549,48 @@ export function initMemory() {
   // beside the self-heal sweep) and on demand via `--migrate-vectors`.
   // Readers accept both formats, so nothing depends on it having run.
 
-  // Migration: memories.source CHECK constraint add 'compression'
-  // SQLite doesn't support ALTER CHECK -> check if current CHECK includes 'compression', rebuild if not
-  try {
-    const memSchema = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='memories'`).get()?.sql || ''
-    if (memSchema && !memSchema.includes("'compression'")) {
-      log('Migration: rebuilding memories table to add compression source')
-      db.exec(`
-        BEGIN TRANSACTION;
-
-        -- Disable FTS triggers during rebuild
-        DROP TRIGGER IF EXISTS trg_mem_fts_insert;
-        DROP TRIGGER IF EXISTS trg_mem_fts_delete;
-        DROP TRIGGER IF EXISTS trg_mem_fts_update;
-
-        ALTER TABLE memories RENAME TO memories_old;
-
-        CREATE TABLE memories (
-          id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
-          content TEXT NOT NULL CHECK (length(content) > 0),
-          summary TEXT,
-          memory_type TEXT NOT NULL DEFAULT 'working'
-            CHECK (memory_type IN ('working', 'short_term', 'long_term', 'permanent')),
-          category TEXT NOT NULL DEFAULT 'general'
-            CHECK (category IN ('general', 'people', 'project', 'decision', 'feedback',
-                                 'bug', 'relationship', 'skill', 'preference')),
-          importance INTEGER NOT NULL DEFAULT 5 CHECK (importance BETWEEN 1 AND 10),
-          emotional_impact INTEGER NOT NULL DEFAULT 0 CHECK (emotional_impact BETWEEN -10 AND 10),
-          source TEXT NOT NULL DEFAULT 'conversation'
-            CHECK (source IN ('conversation', 'observation', 'manual', 'extraction', 'compression')),
-          source_id TEXT,
-          source_platform TEXT DEFAULT 'unknown',
-          tags TEXT DEFAULT '[]',
-          compressed_from TEXT DEFAULT '[]',
-          is_compressed INTEGER NOT NULL DEFAULT 0,
-          memory_level TEXT NOT NULL DEFAULT 'semi_abstract'
-            CHECK (memory_level IN ('concrete_trace', 'semi_abstract', 'meta_knowledge')),
-          metadata TEXT DEFAULT '{}',
-          content_vector TEXT,
-          created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
-          updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
-          last_accessed INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
-          access_count INTEGER NOT NULL DEFAULT 0,
-          expires_at INTEGER,
-          deleted_at INTEGER
-        );
-
-        -- Copy data with explicit column names, fill NULLs with defaults
-        INSERT INTO memories (
-          id, content, summary, memory_type, category, importance, emotional_impact,
-          source, source_id, source_platform, tags, compressed_from, is_compressed,
-          memory_level, metadata, content_vector, created_at, updated_at, last_accessed,
-          access_count, expires_at, deleted_at
-        )
-        SELECT
-          id, content, summary, memory_type, category, importance, emotional_impact,
-          source, source_id, source_platform, tags,
-          COALESCE(compressed_from, '[]') AS compressed_from,
-          COALESCE(is_compressed, 0) AS is_compressed,
-          'semi_abstract' AS memory_level,
-          metadata, content_vector, created_at, updated_at, last_accessed, access_count,
-          expires_at, deleted_at
-        FROM memories_old;
-        DROP TABLE memories_old;
-
-        -- Rebuild indexes
-        CREATE INDEX IF NOT EXISTS idx_mem_type ON memories(memory_type) WHERE deleted_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_mem_category ON memories(category) WHERE deleted_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_mem_importance ON memories(importance DESC) WHERE deleted_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at DESC) WHERE deleted_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_mem_accessed ON memories(last_accessed DESC) WHERE deleted_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_mem_source ON memories(source_platform, source) WHERE deleted_at IS NULL;
-
-        -- Rebuild FTS triggers
-        CREATE TRIGGER trg_mem_fts_insert AFTER INSERT ON memories BEGIN
-          INSERT INTO memories_fts(rowid, content, summary, tags)
-          VALUES (new.rowid, new.content, new.summary, new.tags);
-        END;
-        CREATE TRIGGER trg_mem_fts_delete AFTER DELETE ON memories BEGIN
-          INSERT INTO memories_fts(memories_fts, rowid, content, summary, tags)
-          VALUES ('delete', old.rowid, old.content, old.summary, old.tags);
-        END;
-        CREATE TRIGGER trg_mem_fts_update AFTER UPDATE OF content, summary, tags ON memories BEGIN
-          INSERT INTO memories_fts(memories_fts, rowid, content, summary, tags)
-          VALUES ('delete', old.rowid, old.content, old.summary, old.tags);
-          INSERT INTO memories_fts(rowid, content, summary, tags)
-          VALUES (new.rowid, new.content, new.summary, new.tags);
-        END;
-
-        COMMIT;
-      `)
-      // Rebuild FTS index (triggers were disabled during migration)
-      db.exec(`INSERT INTO memories_fts(memories_fts) VALUES('rebuild')`)
-      log('Migration: memories table rebuilt, FTS reindexed')
-    }
-  } catch (e) {
-    log(`Migration memories CHECK failed: ${e.message}`)
-    try { db.exec('ROLLBACK') } catch {}
+  // Adding a value to SQLite's source CHECK requires a table rebuild. Keep
+  // all columns and rowids, including columns added by the migrations above.
+  const memSchema = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'memories'").pluck().get()
+  const sourceCheck = /CHECK\s*\(\s*source\s+IN\s*\(([^)]+)\)\s*\)/i
+  const allowedSources = memSchema.match(sourceCheck)?.[1]
+  if (allowedSources && !allowedSources.includes("'compression'")) {
+    const replacement = memSchema
+      .replace(/^CREATE TABLE\s+(?:"memories"|memories)/i, 'CREATE TABLE memories_new')
+      .replace(sourceCheck, `CHECK (source IN (${allowedSources}, 'compression'))`)
+    const columns = db.pragma('table_info(memories)').map(row => `"${row.name.replaceAll('"', '""')}"`).join(', ')
+    const dependents = db.prepare(`
+      SELECT sql FROM sqlite_schema WHERE tbl_name = 'memories' AND type IN ('index', 'trigger') AND sql IS NOT NULL
+    `).pluck().all()
+    db.exec(replacement)
+    db.exec(`
+      INSERT INTO memories_new (rowid, ${columns}) SELECT rowid, ${columns} FROM memories;
+      DROP TABLE memories;
+      ALTER TABLE memories_new RENAME TO memories;
+    `)
+    for (const sql of dependents) db.exec(sql)
   }
 
-  // Clean up expired memories
-  expireMemories()
+  if (incompleteSchema) db.exec(ddl)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_mem_expires ON memories(expires_at)
+    WHERE expires_at IS NOT NULL AND deleted_at IS NULL`)
+  if (resolve(resolveConvDbPath()) === resolve(db.name) && !hasTable(db, 'conversation_split_complete')) {
+    ensureConversationSchema(db, schema)
+  }
+}
 
-  // Show stats
-  const stats = getMemoryStats()
-  log(`Stats: ${stats.memories.total_active} memories, ${stats.conversations} conversations, ${stats.activeGoals} active goals`)
+function configureMemory() {
+  _embeddingConfig = process.env.EMBEDDING_API_BASE_URL && process.env.EMBEDDING_API_KEY ? {
+    baseUrl: process.env.EMBEDDING_API_BASE_URL,
+    apiKey: process.env.EMBEDDING_API_KEY,
+    model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small',
+    dimension: parseInt(process.env.EMBEDDING_DIMENSION || '1536', 10),
+  } : null
+  _entityLlmConfig = process.env.ENTITY_LLM_API_BASE_URL && process.env.ENTITY_LLM_API_KEY ? {
+    baseUrl: process.env.ENTITY_LLM_API_BASE_URL,
+    apiKey: process.env.ENTITY_LLM_API_KEY,
+    model: process.env.ENTITY_LLM_MODEL || 'gpt-4o-mini',
+  } : null
 }
 
 // ── Embedding (Optional) ────────────────────────────────────
@@ -851,7 +808,7 @@ function upsertEntity(db, { name, type, aliases }) {
  */
 export async function extractMissingEntities(limit = 100, concurrency = 8) {
   if (!_entityLlmConfig) return { scanned: 0, processed: 0, entities: 0, mentions: 0, failed: 0, skipped: 'no_entity_llm' }
-  const db = getDb()
+  const db = getMemoryWriteDb()
   const rows = db.prepare(`
     SELECT rowid, content FROM memories
     WHERE entities_extracted_at IS NULL AND deleted_at IS NULL
@@ -934,7 +891,7 @@ export function recordConversation(msg) {
     }
   }
 
-  const db = getDb()
+  const db = getConvDb({ tokenizer: true })
   try {
     const stmt = db.prepare(`
       INSERT INTO conversations
@@ -973,7 +930,7 @@ export async function recordConversationAsync(msg) {
   const embedding = await generateEmbedding(msg.content)
   if (embedding) {
     try {
-      getDb().prepare(`UPDATE conversations SET content_vector = ? WHERE rowid = ?`)
+      getConvDb({ tokenizer: true }).prepare(`UPDATE conversations SET content_vector = ? WHERE rowid = ?`)
         .run(encodeVector(embedding), id)   // same Float32 BLOB codec as memories (v2.10)
     } catch {}
   }
@@ -1029,8 +986,8 @@ function _parseEventTime(v) {
  * @param {boolean} [o.requireVec] keep only rows with vector evidence
  * @param {boolean} [o.preferVec] keep only rows with vector evidence when any exist;
  *   otherwise return the unfiltered rows (no embeddings / degraded to FTS)
- * @param {string} [o.source] recall_log label
- * @param {string} [o.sessionId] recall_log session
+ * @param {string} [o.source] recall telemetry label
+ * @param {string} [o.sessionId] caller session
  * @param {number} [o.deadlineMs] the caller's remaining budget in ms; bounds the
  *   embedding wait so the call degrades to FTS inside it (see recallMemoriesHybrid)
  * @returns {Promise<Object>} { hits, count, requested_limit, effective_limit, candidate_limit, capped, trace_id }
@@ -1046,7 +1003,6 @@ export async function recallForClients(o = {}) {
   // enough — the filters are not silently truncating the eligible set.
   const candidatePoolSize = (minImportance > 0 || levels.length > 0) ? Math.max(limit * 3, 30) : limit
 
-  const out = {}
   let memories = await recallMemoriesHybrid({
     query,
     limit: candidatePoolSize,
@@ -1059,7 +1015,6 @@ export async function recallForClients(o = {}) {
     // for the rows actually returned, same contract as buildMemoryContext
     // (#7). Without this every candidate got +1 per hook call.
     _deferAccessBump: true,
-    _out: out,
   })
 
   // Capture the trace BEFORE the filters. recallTrace rides on the returned
@@ -1092,19 +1047,9 @@ export async function recallForClients(o = {}) {
   if (memories.length > 0) {
     try {
       const now = Date.now()
-      const stmt = getDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
+      const stmt = getMemoryWriteDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
       const tx = getDb().transaction((rows) => { for (const m of rows) stmt.run(now, m.rowid) })
       tx(memories)
-    } catch {}
-  }
-
-  // hit_count is the raw pool; final_hit_count is what survived filtering and
-  // actually reached the caller. Without this the utilization stats read as if
-  // every candidate got used.
-  if (out.recallLogId) {
-    try {
-      getDb().prepare('UPDATE recall_log SET final_hit_count = ? WHERE id = ?')
-        .run(memories.length, out.recallLogId)
     } catch {}
   }
 
@@ -1167,7 +1112,7 @@ export function detectEncodingDamage(...texts) {
  * @returns {string|null} memory id
  */
 export function storeMemory(mem, opts = {}) {
-  const db = getDb()
+  const db = getMemoryWriteDb()
   const now = Date.now()
 
   // v2.10: encoding-damage detection — surface silent CJK loss loudly.
@@ -1610,7 +1555,7 @@ function cosineSim(a, b) {
   return (na && nb) ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0
 }
 function findNearDuplicates(db, embedding, excludeId, { topK = 5, threshold = 0.92 } = {}) {
-  if (!_vecLoaded || !embedding) return []
+  if (!embedding || !ensureVectorTable(db)) return []
   let cands
   try {
     // superseded_by IS NULL matters here, not just deleted_at: storeMemory sets
@@ -1669,7 +1614,7 @@ export async function storeMemoryAsync(mem, opts = {}) {
     } catch {}
 
     // Sync to sqlite-vec virtual table (for KNN queries)
-    if (_vecLoaded) {
+    if (ensureVectorTable(db)) {
       try {
         db.prepare(`INSERT OR REPLACE INTO memories_vec(memory_rowid, embedding) VALUES (?, ?)`)
           .run(BigInt(id), new Float32Array(embedding))
@@ -1724,6 +1669,7 @@ export function migrateVectorsToBlob({ db: dbArg = null, limit = Infinity, budge
     try { uv = db.pragma('user_version', { simple: true }) } catch {}
     if (uv >= 13) { out.drained = true; out.remaining = 0; out.ms = Date.now() - t0; return out }
   }
+  ensureSimpleExtension(db)
   const selectBatch = db.prepare(`
     SELECT rowid, content_vector AS v FROM memories
     WHERE typeof(content_vector) = 'text' AND content_vector != ''
@@ -1773,7 +1719,7 @@ export function migrateVectorsToBlob({ db: dbArg = null, limit = Infinity, budge
  */
 export async function embedMissingVectors(limit = 200) {
   if (!_embeddingConfig) return { scanned: 0, embedded: 0, failed: 0, skipped: 'no_embedding_config' }
-  const db = getDb()
+  const db = getMemoryWriteDb()
   const rows = db.prepare(`
     SELECT rowid, content FROM memories
     WHERE deleted_at IS NULL AND (content_vector IS NULL OR content_vector = '')
@@ -1789,7 +1735,7 @@ export async function embedMissingVectors(limit = 200) {
       const vec = await generateEmbedding(row.content)
       if (!vec || vec.length !== dim) { failed++; continue }  // 维度不符 → 拒绝写脏向量
       updateStmt.run(encodeVector(vec), row.rowid)
-      if (_vecLoaded) {
+      if (ensureVectorTable(db)) {
         try {
           db.prepare(`INSERT OR REPLACE INTO memories_vec(memory_rowid, embedding) VALUES (?, ?)`)
             .run(BigInt(row.rowid), new Float32Array(vec))
@@ -1941,7 +1887,7 @@ export function validateMemoryReferences(text, traceId) {
  * @returns {Array}
  */
 export function recallMemories(opts = {}) {
-  const db = getDb()
+  const db = getMemoryWriteDb()
   const { query: queryText, types, categories, tags, minImportance, limit: requestedLimit = 10 } = opts
   const parsedPoolLimit = Number.parseInt(requestedLimit, 10)
   const budget = opts._candidatePool
@@ -2019,9 +1965,11 @@ export function recallMemories(opts = {}) {
           // With simple extension: jieba OR query (filter stop words, any word match)
           // Without: fall back to character-level OR query
           const filterStopWords = !opts._noStopwordFiltering
-          const orQuery = _simpleLoaded
-            ? buildJiebaOrQuery(ftsQueryParam, filterStopWords)
-            : buildQuotedFtsOrQuery(ftsQueryParam, filterStopWords)
+          // A cold jieba dictionary read can consume most of a hook's
+          // fallback budget. Simple/FTS still tokenizes the quoted terms.
+          const useJieba = !opts.deadlineMs || opts.deadlineMs > 600
+          const orQuery = (useJieba && buildJiebaOrQuery(db, ftsQueryParam, filterStopWords))
+            || buildQuotedFtsOrQuery(ftsQueryParam, filterStopWords)
 
           if (orQuery) {
             const sql = `
@@ -2298,16 +2246,13 @@ export async function recallMemoriesHybrid(opts = {}) {
   // believing they were on the hybrid path — same rowids, same order, ~2ms, no
   // network. Surface the reason instead: warn once per process per reason, and
   // tag the returned array so callers can assert on it.
-  // Touch the db first: sqlite-vec loads lazily inside getDb(), so reading
-  // _vecLoaded before that would report a stale "not loaded" on the very first
-  // call of a process and mislabel the reason.
-  if (queryText) { try { getDb() } catch {} }
-  if (!queryText || !_vecLoaded || !_embeddingConfig) {
+  const vectorReady = queryText && _embeddingConfig && ensureVectorTable(getDb())
+  if (!vectorReady) {
     const reason = !queryText
       ? 'no-query'
-      : !_vecLoaded
-        ? 'vec-extension-not-loaded'
-        : 'no-embedding-config (did you load .env.local and call initMemory()?)'
+      : !_embeddingConfig
+        ? 'no-embedding-config (did you load .env.local and call initMemory()?)'
+        : 'vec-extension-not-loaded'
     if (queryText && !_hybridDegradeWarned.has(reason)) {
       _hybridDegradeWarned.add(reason)
       log(`recallMemoriesHybrid degraded to FTS-only: ${reason}`)
@@ -2575,7 +2520,7 @@ export async function recallMemoriesHybrid(opts = {}) {
  * Get recent N conversations (AIRI-style findLastNMessages)
  */
 export function getRecentConversations(chatId, limit = 20) {
-  const db = getDb()
+  const db = getConvDb()
   try {
     return db.prepare(`
       SELECT id, platform, from_id, from_name, role, content, created_at, metadata
@@ -2627,16 +2572,16 @@ function memoryFallbackConversationSegments(queryText, opts = {}) {
  * Search relevant conversations + context window expansion (AIRI-style findRelevantMessages)
  */
 export function searchConversations(queryText, opts = {}) {
-  const db = getDb()
   const { chatId, limit = 3, contextWindow = 3 } = opts
 
   if (!queryText?.trim()) return []
 
   try {
+    const db = getConvDb({ tokenizer: true })
     let anchorSQL, anchorParams
-    if (_simpleLoaded) {
+    if (simpleConnections.get(db)) {
       const sanitizedQuery = sanitizeFtsText(queryText)
-      const convOrQuery = buildJiebaOrQuery(sanitizedQuery) || buildQuotedFtsOrQuery(sanitizedQuery)
+      const convOrQuery = buildJiebaOrQuery(db, sanitizedQuery) || buildQuotedFtsOrQuery(sanitizedQuery)
       if (!convOrQuery) return []
       anchorSQL = `
         SELECT c.rowid, c.chat_id, c.created_at, cf.rank AS fts_rank
@@ -2670,30 +2615,32 @@ export function searchConversations(queryText, opts = {}) {
       const fallback = memoryFallbackConversationSegments(queryText, opts)
       if (fallback.length > 0) return fallback
       try {
-        db.prepare('INSERT INTO search_misses (query, source, hit_count) VALUES (?, ?, 0)')
+        getDb().prepare('INSERT INTO search_misses (query, source, hit_count) VALUES (?, ?, 0)')
           .run(queryText.slice(0, 500), 'search_conversations')
       } catch {}
       return []
     }
 
     const contextStmt = db.prepare(`
-      SELECT id, platform, from_id, from_name, role, content, created_at
-      FROM (
-        SELECT * FROM conversations WHERE chat_id = ? AND created_at <= ? ORDER BY created_at DESC LIMIT ?
+      SELECT id, platform, from_id, from_name, role, content, created_at FROM (
+        SELECT * FROM (
+          SELECT rowid, * FROM conversations WHERE chat_id = ? AND (created_at, rowid) <= (?, ?)
+          ORDER BY created_at DESC, rowid DESC LIMIT ?
+        )
+        UNION ALL
+        SELECT * FROM (
+          SELECT rowid, * FROM conversations WHERE chat_id = ? AND (created_at, rowid) > (?, ?)
+          ORDER BY created_at ASC, rowid ASC LIMIT ?
+        )
       )
-      UNION ALL
-      SELECT id, platform, from_id, from_name, role, content, created_at
-      FROM (
-        SELECT * FROM conversations WHERE chat_id = ? AND created_at > ? ORDER BY created_at ASC LIMIT ?
-      )
-      ORDER BY created_at ASC
+      ORDER BY created_at ASC, rowid ASC
     `)
 
     return anchors.map(anchor => ({
       score: Math.abs(anchor.fts_rank),
       messages: contextStmt.all(
-        anchor.chat_id, anchor.created_at, contextWindow + 1,
-        anchor.chat_id, anchor.created_at, contextWindow,
+        anchor.chat_id, anchor.created_at, anchor.rowid, contextWindow + 1,
+        anchor.chat_id, anchor.created_at, anchor.rowid, contextWindow,
       ),
     }))
   } catch (e) {
@@ -2906,7 +2853,7 @@ export async function buildMemoryContext(opts = {}) {
   if (injectedIds.length > 0) {
     try {
       const now = Date.now()
-      const stmt = getDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
+      const stmt = getMemoryWriteDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
       const tx = getDb().transaction((ids) => { for (const id of ids) stmt.run(now, Number(id)) })
       tx(injectedIds)
     } catch {}
@@ -2985,7 +2932,7 @@ function surfaceRandomMemories(db, excludeRowids, slotsAvailable, nowMs) {
 
 /** Clean up expired memories (both TTL path and supersede chain) */
 export function expireMemories() {
-  const db = getDb()
+  const db = getMemoryWriteDb()
   try {
     // Path 1: TTL-based expiry
     const r1 = db.prepare(`
@@ -3008,7 +2955,7 @@ export function expireMemories() {
 
 /** Memory promotion: working -> short_term -> long_term */
 export function promoteMemories() {
-  const db = getDb()
+  const db = getMemoryWriteDb()
   try {
     const r1 = db.prepare(`
       UPDATE memories
@@ -3059,7 +3006,7 @@ export function promoteMemories() {
 //   dry run: { processed (= rows scanned), distribution, sample, dryRun: true }
 export function runDecayCycle(opts = {}) {
   const { tauHours = 24, bBase = 0.7, dryRun = false } = opts
-  const db = getDb()
+  const db = opts.dryRun ? getDb() : getMemoryWriteDb()
   const now = Date.now()
   const tauMs = tauHours * 3600_000
   let processed = 0
@@ -3158,7 +3105,7 @@ export function runDecayCycle(opts = {}) {
 // Returns { scanned, candidates, demoted, promoted, clamped, anchor }
 export function runLevelMigration(opts = {}) {
   const { limit = Infinity, dryRun = false, anchorPath = null } = opts
-  const db = getDb()
+  const db = opts.dryRun ? getDb() : getMemoryWriteDb()
   const now = Date.now()
   const D30 = 30 * 86400_000, D90 = 90 * 86400_000
   const out = { scanned: 0, candidates: 0, demoted: 0, promoted: 0, clamped: 0, anchor: anchorPath || null }
@@ -3244,7 +3191,8 @@ export function runLevelMigration(opts = {}) {
 export function getMemoriesByIds(ids, opts = {}) {
   if (!Array.isArray(ids) || ids.length === 0) return []
   const { includeDeleted = false } = opts
-  const db = getDb()
+  const db = opts.db || getDb()
+  if (!hasTable(db, 'memories')) return []
   // Accept string or number; rowid is INTEGER but storeMemory returns String(lastInsertRowid)
   const normalized = ids.map(String).filter(s => /^\d+$/.test(s))
   if (normalized.length === 0) return []
@@ -3300,7 +3248,8 @@ export function getMemoryStats() {
         SUM(CASE WHEN memory_type = 'permanent' AND deleted_at IS NULL THEN 1 ELSE 0 END) AS permanent
       FROM memories
     `).get()
-    const conv = db.prepare(`SELECT COUNT(*) AS count FROM conversations`).get()
+    const convDb = getConvDb()
+    const conv = convDb.prepare(`SELECT COUNT(*) AS count FROM conversations`).get()
 
     // Vector coverage: fraction of active memories with a content_vector.
     // Surfaced on /health so callers can alert when it drops (indicates a
@@ -3345,6 +3294,7 @@ export function getMemoryStats() {
         permanent: mem?.permanent || 0,
       },
       conversations: conv?.count || 0,
+      conversationsDbSeparate: convDb !== db,
       activeGoals: goals?.count || 0,
       compressionPressure,
       deadKnowledge: deadKnowledge?.count || 0,
@@ -3368,7 +3318,7 @@ export function getMemoryStats() {
  * Scans ~/.claude/projects/ for all .jsonl files, extracts user + assistant text
  */
 export function indexSessionTranscripts() {
-  const db = getDb()
+  const db = getConvDb({ tokenizer: true })
   const projectsDir = resolve(process.env.HOME || process.env.USERPROFILE || '', '.claude/projects')
 
   if (!existsSync(projectsDir)) {
@@ -3527,7 +3477,7 @@ export function indexSessionTranscripts() {
  */
 export async function compressOldConversations(opts = {}) {
   const { chatId, olderThanDays = 30, minMessages = 20 } = opts
-  const db = getDb()
+  const db = getConvDb()
   const cutoff = Date.now() - olderThanDays * 86400_000
 
   // 1. Find target conversations
@@ -3653,7 +3603,7 @@ export async function compressOldConversations(opts = {}) {
  */
 export async function compressAllOldConversations(opts = {}) {
   const { olderThanDays = 30, minMessages = 20 } = opts
-  const db = getDb()
+  const db = getConvDb()
   const cutoff = Date.now() - olderThanDays * 86400_000
 
   const candidates = db.prepare(`
@@ -3689,6 +3639,88 @@ export async function compressAllOldConversations(opts = {}) {
 // exactly one place.
 
 const LOCATION_KINDS = ['dir', 'file', 'glob_root', 'executable', 'url', 'other']
+const locationColumns = 'name, path, kind, aliases, notes, created_at, updated_at'
+let locationCache = null
+
+function hasTable(db, name) {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name)
+}
+
+function readOnly(dbPath, fallback, read) {
+  const Database = require('better-sqlite3')
+  let db
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true })
+  } catch (error) {
+    if (error.code === 'SQLITE_CANTOPEN' && !existsSync(dbPath)) return fallback
+    throw error
+  }
+  try { return read(db) } finally { db.close() }
+}
+
+function ensureLocationsSchema(db) {
+  if (hasTable(db, 'location_aliases')) return
+  db.transaction(() => {
+    if (hasTable(db, 'location_aliases')) return
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS locations (
+        name TEXT PRIMARY KEY,
+        path TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'dir'
+          CHECK (kind IN ('dir', 'file', 'glob_root', 'executable', 'url', 'other')),
+        aliases TEXT NOT NULL DEFAULT '[]',
+        notes TEXT,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
+        updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
+      );
+      CREATE INDEX IF NOT EXISTS idx_locations_kind ON locations(kind);
+      CREATE TABLE location_aliases (
+        alias TEXT NOT NULL,
+        name TEXT NOT NULL,
+        PRIMARY KEY (alias, name)
+      ) WITHOUT ROWID;
+      CREATE INDEX idx_location_aliases_name ON location_aliases(name);
+      INSERT OR IGNORE INTO location_aliases
+        SELECT value, locations.name FROM locations, json_each(
+          CASE WHEN json_valid(aliases) THEN aliases ELSE '[]' END
+        ) WHERE type = 'text';
+      CREATE TRIGGER trg_location_aliases_insert AFTER INSERT ON locations BEGIN
+        INSERT OR IGNORE INTO location_aliases
+          SELECT value, new.name FROM json_each(new.aliases) WHERE type = 'text';
+      END;
+      CREATE TRIGGER trg_location_aliases_update AFTER UPDATE OF name, aliases ON locations BEGIN
+        DELETE FROM location_aliases WHERE name = old.name;
+        INSERT OR IGNORE INTO location_aliases
+          SELECT value, new.name FROM json_each(new.aliases) WHERE type = 'text';
+      END;
+      CREATE TRIGGER trg_location_aliases_delete AFTER DELETE ON locations BEGIN
+        DELETE FROM location_aliases WHERE name = old.name;
+      END;
+    `)
+  }).immediate()
+}
+
+function getLocationWriteDb() {
+  const db = getDb()
+  ensureLocationsSchema(db)
+  return db
+}
+
+export function getCachedLocations() {
+  const db = getDb()
+  const version = db.pragma('data_version', { simple: true })
+  if (locationCache?.version === version) return locationCache
+  const locations = listLocations({ db })
+  const byKey = new Map()
+  for (const row of locations) {
+    for (const alias of row.aliases) {
+      if (!byKey.has(alias)) byKey.set(alias, row)
+    }
+  }
+  for (const row of locations) byKey.set(row.name, row)
+  locationCache = { version, locations, byKey }
+  return locationCache
+}
 
 function normalizeAliases(input) {
   if (!input) return []
@@ -3726,7 +3758,7 @@ export function setLocation(loc) {
   const notesProvided = Object.prototype.hasOwnProperty.call(loc, 'notes')
   const notes = notesProvided ? (loc.notes ?? null) : null
 
-  const db = getDb()
+  const db = getLocationWriteDb()
   const now = Date.now()
 
   // Everything below runs inside a single transaction so that:
@@ -3758,14 +3790,11 @@ export function setLocation(loc) {
         err.code = 'MNEME_ALIAS_COLLISION'
         throw err
       }
-      const aliasClash = db.prepare(`SELECT name, aliases FROM locations WHERE aliases LIKE ? ESCAPE '\\' AND name != ?`).all('%' + JSON.stringify(a).slice(1, -1).replace(/[%_\\]/g, '\\$&') + '%', name)
-      for (const row of aliasClash) {
-        const otherAliases = safeJsonParse(row.aliases, [])
-        if (otherAliases.includes(a)) {
-          const err = new Error(`setLocation: alias "${a}" already registered under "${row.name}"`)
-          err.code = 'MNEME_ALIAS_COLLISION'
-          throw err
-        }
+      const aliasClash = db.prepare('SELECT name FROM location_aliases WHERE alias = ? AND name != ?').get(a, name)
+      if (aliasClash) {
+        const err = new Error(`setLocation: alias "${a}" already registered under "${aliasClash.name}"`)
+        err.code = 'MNEME_ALIAS_COLLISION'
+        throw err
       }
     }
     // Drop self-alias silently.
@@ -3791,25 +3820,33 @@ export function setLocation(loc) {
     `).run(name, path, kind, JSON.stringify(cleanedAliases), notes, now, now)
     return { name, path, kind, aliases: cleanedAliases, notes, created: true, updated: false }
   })
-  return runTx()
+  const result = runTx.immediate()
+  locationCache = null
+  return result
 }
 
 /**
  * getLocation(nameOrAlias) → row or null.
- * Resolves by primary key first, then by alias membership. Alias scan is a
- * linear pass over the (small) table + JSON check per row.
+ * Resolves by primary key first, then by indexed alias where available.
  */
-export function getLocation(nameOrAlias) {
+export function getLocation(nameOrAlias, db = getDb()) {
   if (!nameOrAlias) return null
   const query = String(nameOrAlias).trim()
   if (!query) return null
-  const db = getDb()
+  if (!hasTable(db, 'locations')) return null
   const direct = db.prepare(`
     SELECT name, path, kind, aliases, notes, created_at, updated_at
     FROM locations WHERE name = ?
   `).get(query)
   if (direct) {
     return { ...direct, aliases: safeJsonParse(direct.aliases, []) }
+  }
+  if (hasTable(db, 'location_aliases')) {
+    const row = db.prepare(`
+      SELECT ${locationColumns} FROM locations
+      WHERE name = (SELECT name FROM location_aliases WHERE alias = ? ORDER BY name LIMIT 1)
+    `).get(query)
+    return row ? { ...row, aliases: safeJsonParse(row.aliases, []) } : null
   }
   // Escape LIKE-glob metachars in the query fragment so an alias containing
   // '%' or '_' doesn't degrade into a full-table scan. `\` is the default
@@ -3830,7 +3867,8 @@ export function getLocation(nameOrAlias) {
  * listLocations({ kind }) → array sorted by name.
  */
 export function listLocations(opts = {}) {
-  const db = getDb()
+  const db = opts.db || getDb()
+  if (!hasTable(db, 'locations')) return []
   const rows = opts.kind
     ? db.prepare(`SELECT name, path, kind, aliases, notes, created_at, updated_at FROM locations WHERE kind = ? ORDER BY name ASC`).all(opts.kind)
     : db.prepare(`SELECT name, path, kind, aliases, notes, created_at, updated_at FROM locations ORDER BY name ASC`).all()
@@ -3842,8 +3880,9 @@ export function listLocations(opts = {}) {
  */
 export function deleteLocation(name) {
   if (!name) return false
-  const db = getDb()
+  const db = getLocationWriteDb()
   const info = db.prepare('DELETE FROM locations WHERE name = ?').run(String(name).trim())
+  locationCache = null
   return info.changes > 0
 }
 
@@ -3873,7 +3912,7 @@ export function importLocations(entries, opts = {}) {
   // the whole batch back instead of leaving rows 1..N-1 committed and N+
   // absent. On error the caller sees the partial stats plus the error list
   // but the DB state matches the pre-import snapshot.
-  const db = getDb()
+  const db = getLocationWriteDb()
   const tx = db.transaction(() => {
     for (const row of rows) {
       try {
@@ -3889,7 +3928,7 @@ export function importLocations(entries, opts = {}) {
       }
     }
   })
-  tx()
+  tx.immediate()
   return stats
 }
 
@@ -3940,10 +3979,23 @@ function buildQuotedFtsOrQuery(text, filterStopWords = true) {
 /**
  * Build FTS OR query using jieba segmentation (when simple extension is loaded)
  */
-function buildJiebaOrQuery(text, filterStopWords = true) {
-  if (!_simpleLoaded) return null
+function buildJiebaOrQuery(db, text, filterStopWords = true) {
+  if (!simpleConnections.get(db)) return null
   try {
-    const db = getDb()
+    if (!jiebaConnections.has(db)) {
+      // The Windows cppjieba build uses narrow file APIs. Node resolves module
+      // junctions to their real path, which may contain non-ASCII characters.
+      const cwd = process.cwd()
+      const local = relative(realpathSync(cwd), SIMPLE_DICT_PATH)
+      const candidates = process.platform === 'win32'
+        ? [SIMPLE_DICT_PATH, resolve(cwd, local), local].filter(p => /^[\x20-\x7e]+$/.test(p))
+        : [SIMPLE_DICT_PATH]
+      const files = ['jieba.dict.utf8', 'hmm_model.utf8', 'user.dict.utf8', 'idf.utf8', 'stop_words.utf8']
+      const dict = candidates.find(p => files.every(file => existsSync(resolve(p, file))))
+      if (dict) db.prepare('SELECT jieba_dict(?)').run(dict)
+      jiebaConnections.set(db, !!dict)
+    }
+    if (!jiebaConnections.get(db)) return null
     const jiebaRaw = db.prepare('SELECT jieba_query(?) AS q').get(text.slice(0, 200))?.q || ''
     const terms = [...jiebaRaw.matchAll(/"([^"]+)"/g)].map(m => m[1])
     const keywords = terms.filter(t => t.length > 1 && (!filterStopWords || !FTS_STOP_WORDS.has(t.toLowerCase())))
@@ -3979,6 +4031,9 @@ function tokenizeForLike(text, filterStopWords = true) {
 
 /** Close database connection */
 export function closeMemory() {
+  if (_convDb && _convDb !== _db) _convDb.close()
+  _convDb = null
+  locationCache = null
   if (_db) {
     _db.close()
     _db = null
@@ -3993,7 +4048,9 @@ import { realpathSync as _realpath } from 'node:fs'
 // argv[1], so running through a symlinked checkout (E:/project/mneme ->
 // G:/project/mneme) made _isMain false and every CLI call exited 0 silently.
 const _real = (p) => { try { return _realpath(p) } catch { return resolve(p) } }
-const _isMain = process.argv[1] && _real(process.argv[1]) === _real(_ftu(import.meta.url))
+const entryFile = _ftu(import.meta.url)
+const argvFile = process.argv[1]
+const _isMain = argvFile && (resolve(argvFile) === entryFile || _real(argvFile) === _real(entryFile))
 
 if (_isMain) {
   ;(async () => {
@@ -4003,6 +4060,8 @@ if (_isMain) {
     return i !== -1 ? (args[i + 1] || '') : null
   }
   const hasFlag = (flag) => args.includes(flag)
+  const locationOnly = ['--get-path', '--list-paths', '--set-path', '--delete-path', '--import-paths',
+    '--get-by-id', '--get-by-ids'].includes(args[0])
 
   // v2.3: CLI self-loads ../.env.local (EMBEDDING_API_* etc.), same as mcp-server.
   // Hooks spawn this CLI from Claude Code's env, which does NOT carry the embedding
@@ -4011,7 +4070,7 @@ if (_isMain) {
   // had never actually run hybrid). Only fills vars that are not already set.
   try {
     const envFile = resolve(__dirname, '..', '.env.local')
-    if (existsSync(envFile)) {
+    if ((!locationOnly || !process.env.TOKENMEM_DB_PATH) && existsSync(envFile)) {
       for (const line of readFileSync(envFile, 'utf-8').split('\n')) {
         const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
         if (m && process.env[m[1]] == null) process.env[m[1]] = m[2].trim()
@@ -4123,7 +4182,7 @@ if (_isMain) {
   }
 
   try {
-    initMemory()
+    if (!locationOnly) initMemory()
 
     if (hasFlag('--stats')) {
       const stats = getMemoryStats()
@@ -4163,10 +4222,7 @@ if (_isMain) {
           ).get(now).c
           result.expire = { dryRun: true, would_soft_delete: wouldExpire }
         } else {
-          const before = getMemoryStats().memories.total_active
-          expireMemories()
-          const after = getMemoryStats().memories.total_active
-          result.expire = { removed: before - after }
+          result.expire = { removed: expireMemories() }
         }
       }
       // Step 2: decay — refresh decay_score based on last_accessed. Idempotent.
@@ -4179,7 +4235,6 @@ if (_isMain) {
         result.level_migrate = runLevelMigration({ limit: levelLimit, anchorPath: levelAnchor, dryRun })
       }
       result.finished_at = new Date().toISOString()
-      result.stats = getMemoryStats()
       process.stdout.write(JSON.stringify(result, null, 2) + '\n')
 
     } else if (hasFlag('--level-migrate')) {
@@ -4210,7 +4265,7 @@ if (_isMain) {
       if (!ids.length) {
         process.stdout.write(JSON.stringify({ ok: false, error: 'no valid rowids; usage: --shrink-ack 123,456' }) + '\n')
       } else {
-        const db = getDb()
+        const db = getMemoryWriteDb()
         const now = Date.now()
         const note = getFlag('--note') || null
         const stmt = db.prepare(`
@@ -4288,7 +4343,7 @@ if (_isMain) {
         process.stderr.write('usage: --get-path <nameOrAlias> [--format text|json]\n')
         process.exitCode = 2
       } else {
-        const row = getLocation(query)
+        const row = readOnly(resolveDbPath(), null, db => getLocation(query, db))
         if ((getFlag('--format') || 'text') === 'json') {
           process.stdout.write(JSON.stringify(row, null, 2) + '\n')
         } else if (row) {
@@ -4300,7 +4355,7 @@ if (_isMain) {
     } else if (hasFlag('--list-paths')) {
       // v2.8: `--list-paths [--kind K] [--format text|json]`
       const kind = getFlag('--kind') || undefined
-      const rows = listLocations({ kind })
+      const rows = readOnly(resolveDbPath(), [], db => listLocations({ kind, db }))
       if ((getFlag('--format') || 'text') === 'json') {
         process.stdout.write(JSON.stringify(rows, null, 2) + '\n')
       } else {
@@ -4403,6 +4458,7 @@ if (_isMain) {
         preferVec: hasFlag('--prefer-vec'),
         source: getFlag('--source') || 'cli',
         sessionId: getFlag('--session-id') || null,
+        deadlineMs: parsePosIntFlag('--deadline-ms', null),
       })
       const memories = res.hits
 
@@ -4421,11 +4477,11 @@ if (_isMain) {
       }
 
     } else if (getFlag('--get-by-id') !== null || getFlag('--get-by-ids') !== null) {
-      const idsRaw = getFlag('--get-by-id') || getFlag('--get-by-ids')
+      const idsRaw = getFlag('--get-by-id') ?? getFlag('--get-by-ids') ?? ''
       const ids = idsRaw.split(',').map(s => s.trim()).filter(Boolean)
       const includeDeleted = process.argv.includes('--include-deleted')
       const format = getFlag('--format') || 'text'
-      const rows = getMemoriesByIds(ids, { includeDeleted })
+      const rows = readOnly(resolveDbPath(), [], db => getMemoriesByIds(ids, { includeDeleted, db }))
       if (format === 'json') {
         process.stdout.write(JSON.stringify(rows, null, 2) + '\n')
       } else if (rows.length === 0) {
@@ -4462,7 +4518,7 @@ if (_isMain) {
           process.stderr.write(`Error: --supersedes takes comma-separated rowids, got: ${bad.join(', ')}\n`)
           process.exit(1)
         }
-        const live = getMemoriesByIds(supersedes).map(r => String(r.rowid))
+        const live = getMemoriesByIds(supersedes).filter(r => r.superseded_by == null).map(r => String(r.rowid))
         const missing = supersedes.filter(s => !live.includes(s))
         if (missing.length) {
           process.stderr.write(`Error: --supersedes target(s) not live (deleted, already superseded, or nonexistent): ${missing.join(', ')}\n`)
@@ -4525,7 +4581,7 @@ if (_isMain) {
         importance: 5,
         source: 'compression',
         sourceId: sessionId,
-        sourcePlatform: 'claude-code',
+        sourcePlatform: getFlag('--platform') || 'claude-code',
         tags: ['compact', 'auto-summary', 'session-transcript'],
       })
       process.stdout.write(`stored compact summary: memory id ${id}\n`)

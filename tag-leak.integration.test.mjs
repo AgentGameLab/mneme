@@ -8,6 +8,7 @@
 //
 // Run: TOKENMEM_DB_PATH=/tmp/x.db node tag-leak.integration.test.mjs
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, unlinkSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -31,12 +32,16 @@ const check = (label, cond, detail = '') => {
 async function withServer(dbPath, extraEnv, fn) {
   const port = 18960 + Math.floor(Math.random() * 30)
   const srv = spawn(process.execPath, [resolve(__dirname, 'mcp-server.mjs'), '--transport=http', `--port=${port}`], {
-    env: { ...process.env, TOKENMEM_DB_PATH: dbPath, MNEME_AUTH: 'off', ...extraEnv }, stdio: 'ignore',
+    env: { ...process.env, TOKENMEM_DB_PATH: dbPath, MNEME_AUTH: 'off', ...extraEnv },
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   })
   try {
     let up = false
     for (let i = 0; i < 40 && !up; i++) {
-      try { up = (await fetch(`http://127.0.0.1:${port}/health`)).ok } catch {}
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/health`)
+        up = r.ok && (await r.json()).pid === srv.pid
+      } catch {}
       if (!up) await new Promise(r => setTimeout(r, 500))
     }
     if (!up) throw new Error('server did not come up')
@@ -45,7 +50,12 @@ async function withServer(dbPath, extraEnv, fn) {
     const store = async (args) => (await client.callTool({ name: 'store_memory', arguments: args })).content[0].text
     try { await fn(store) } finally { await client.close() }
   } finally {
-    srv.kill()
+    if (srv.exitCode === null && srv.signalCode === null) {
+      const exited = once(srv, 'exit')
+      if (srv.connected) srv.send({ type: 'shutdown' })
+      else srv.kill()
+      await exited
+    }
   }
 }
 

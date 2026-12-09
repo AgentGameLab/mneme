@@ -91,8 +91,8 @@ function check(label, cond, detail = '') {
     check('--health inflation.total >= 8', report.inflation.total >= 8, `total=${report.inflation.total}`)
     check('--health surfaces concrete importance violation', report.inflation.concrete_importance_violations >= 1)
     check('--health lists dead_concrete rows', report.dead_concrete.length >= 3, `count=${report.dead_concrete.length}`)
-    check('--health blindspot gracefully unavailable on fresh DB',
-      report.blindspot && report.blindspot.available === false)
+    check('--health sees recall_traces with no activity on fresh DB',
+      report.blindspot?.telemetry_source === 'recall_traces' && report.blindspot.total_calls === 0)
     check('--health has thresholds', typeof report.thresholds === 'object' && report.thresholds.sim_dup > 0)
   }
 }
@@ -349,11 +349,11 @@ function check(label, cond, detail = '') {
   // creates the table in initMemory(), making the "no table" state unreachable
   // and this check a false failure. Dropping it first tests detectBlindspot's
   // logic either way.
-  db.exec('DROP TABLE IF EXISTS recall_log')
+  db.exec('DROP TABLE IF EXISTS recall_log; DROP TABLE IF EXISTS recall_traces')
 
   const noTable = detectBlindspot(db)
   check('(d) missing recall_log reads as "not instrumented"',
-    noTable.available === false && !noTable.instrumentation_stalled && /not present/.test(noTable.reason),
+    noTable.available === false && !noTable.instrumentation_stalled && /unavailable/.test(noTable.reason),
     JSON.stringify(noTable))
 
   db.exec(`CREATE TABLE IF NOT EXISTS recall_log (

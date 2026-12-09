@@ -33,6 +33,7 @@
 //   - Session-scoped dedup shared with prompt-recall via a separate file.
 
 import { spawnSync } from 'node:child_process'
+import { cliDeadlineMs, recallOverHttp } from './recall-http.mjs'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs'
 import { resolve, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -42,8 +43,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.USERPROFILE || process.env.HOME || __dirname
 
 // Parse a positive integer env var, silently falling back on bad input.
-// See the identical helper in prompt-recall.mjs — kept duplicated because
-// these two hooks are meant to be individually copyable.
+// See the identical local configuration helper in prompt-recall.mjs.
 function intEnv(name, fallback) {
   const raw = process.env[name]
   if (raw === undefined || raw === '') return fallback
@@ -183,24 +183,8 @@ function passThroughDbEnv() {
   return env
 }
 
-// Ask the warm server first. Any failure at all — server down, timeout, bad
-// JSON, non-200 — returns null so the caller spawns the CLI instead.
-async function recallOverHttp(body) {
-  if (!CFG.httpUrl) return null   // DB pinned without a URL — spawn instead
-  try {
-    const ctl = new AbortController()
-    const t = setTimeout(() => ctl.abort(), CFG.httpTimeoutMs)
-    const headers = { 'Content-Type': 'application/json' }
-    if (process.env.MNEME_HOST_TOKEN) headers.Authorization = `Bearer ${process.env.MNEME_HOST_TOKEN}`
-    const r = await fetch(CFG.httpUrl, { method: 'POST', headers, body: JSON.stringify(body), signal: ctl.signal })
-    clearTimeout(t)
-    if (!r.ok) return null
-    const j = await r.json()
-    return Array.isArray(j?.hits) ? j : null
-  } catch { return null }
-}
 async function runRecall(query, sessionId) {
-  const viaHttp = await recallOverHttp({
+  const viaHttp = await recallOverHttp(CFG, HOME, {
     query: query,
     limit: CFG.limit,
     min_importance: CFG.minImportance,
@@ -222,11 +206,12 @@ async function runRecall(query, sessionId) {
     '--level', CFG.level,
     '--limit', String(CFG.limit),
     '--source', 'mneme-tool-recall',
+    '--deadline-ms', String(cliDeadlineMs),
     '--session-id', sessionId,
   ]
   const r = spawnSync(process.execPath, args, {
     encoding: 'utf-8',
-    timeout: CFG.timeoutMs,
+    timeout: CFG.httpUrl ? Math.min(CFG.timeoutMs, 750) : CFG.timeoutMs,
     env: passThroughDbEnv(),
   })
   if (r.status !== 0 || r.error) return null

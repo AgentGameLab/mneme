@@ -30,7 +30,7 @@
 //                          vector evidence (default: 0.95; ignored without embeddings)
 //   MNEME_LIMIT            max recall candidates (default: 5)
 //   MNEME_STATE_DIR        session-dedup file dir (default: ~/.claude/hooks)
-//   MNEME_TIMEOUT_MS       spawn timeout (default: 2800)
+//   MNEME_TIMEOUT_MS       spawn timeout (default: 2800; HTTP fallback capped at 750)
 //
 // Design notes:
 //   - fast path only. Semantic recall would require an embedding key at
@@ -41,6 +41,7 @@
 //   - Session-scoped dedup: same rowid never re-injected within a session.
 
 import { spawnSync } from 'node:child_process'
+import { cliDeadlineMs, recallOverHttp } from './recall-http.mjs'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -149,24 +150,8 @@ function passThroughDbEnv() {
   return env
 }
 
-// Ask the warm server first. Any failure at all — server down, timeout, bad
-// JSON, non-200 — returns null so the caller spawns the CLI instead.
-async function recallOverHttp(body) {
-  if (!CFG.httpUrl) return null   // DB pinned without a URL — spawn instead
-  try {
-    const ctl = new AbortController()
-    const t = setTimeout(() => ctl.abort(), CFG.httpTimeoutMs)
-    const headers = { 'Content-Type': 'application/json' }
-    if (process.env.MNEME_HOST_TOKEN) headers.Authorization = `Bearer ${process.env.MNEME_HOST_TOKEN}`
-    const r = await fetch(CFG.httpUrl, { method: 'POST', headers, body: JSON.stringify(body), signal: ctl.signal })
-    clearTimeout(t)
-    if (!r.ok) return null
-    const j = await r.json()
-    return Array.isArray(j?.hits) ? j : null
-  } catch { return null }
-}
 async function runRecall(query, sessionId) {
-  const viaHttp = await recallOverHttp({
+  const viaHttp = await recallOverHttp(CFG, HOME, {
     query: query,
     limit: CFG.limit,
     min_importance: CFG.minImportance,
@@ -197,12 +182,13 @@ async function runRecall(query, sessionId) {
     '--level', CFG.level,
     '--limit', String(CFG.limit),
     '--source', 'mneme-prompt-recall',
+    '--deadline-ms', String(cliDeadlineMs),
     '--prefer-vec',
     '--session-id', sessionId,
   ]
   const r = spawnSync(process.execPath, args, {
     encoding: 'utf-8',
-    timeout: CFG.timeoutMs,
+    timeout: CFG.httpUrl ? Math.min(CFG.timeoutMs, 750) : CFG.timeoutMs,
     env: passThroughDbEnv(),
   })
   if (r.status !== 0 || r.error) return null

@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   initMemory,
+  expireMemories,
   recallMemories,
   getMemoriesByIds,
   storeMemory,
@@ -43,6 +44,7 @@ import {
   closeMemory,
   setLocation,
   getLocation,
+  getCachedLocations,
   listLocations,
   deleteLocation,
 } from './index.mjs'
@@ -64,7 +66,7 @@ if (existsSync(envPath)) {
     // Existing env wins — launcher-set values still override the file.
     if (m && process.env[m[1]] === undefined) {
       process.env[m[1]] = m[2].trim()
-    } else if (m && m[2].trim() === '') {
+    } else if (m && m[2].trim() === '' && !['TOKENMEM_DB_PATH', 'TOKENMEM_CONV_DB_PATH'].includes(m[1])) {
       // ...except an explicitly empty value, which CLEARS the variable. Without
       // this, `MNEME_QUARANTINE_HOSTS=` cannot turn quarantine back off once
       // something upstream has set it — the file says off, the env says on, and
@@ -77,6 +79,7 @@ if (existsSync(envPath)) {
 
 // Initialize memory system once at startup
 initMemory()
+setInterval(expireMemories, 10 * 60 * 1000).unref()
 
 // Startup self-heal sweep: backfill missing content_vector on active memories.
 // Fire-and-forget, doesn't block server startup; no-op when embedding is
@@ -100,7 +103,10 @@ embedMissingVectors(500).then(r => {
       const r = migrateVectorsToBlob({ limit: 200, skipIfComplete: true })
       converted += r.converted; skipped += r.skipped
       if (r.drained) {
-        if (converted || skipped) console.error(`[mneme] Migration 013: ${converted} vector(s) -> Float32 BLOB, ${skipped} unparseable cleared — complete`)
+        initMemory()
+        if (converted || skipped) {
+          console.error(`[mneme] Migration 013: ${converted} vector(s) -> Float32 BLOB, ${skipped} unparseable cleared — complete`)
+        }
         return
       }
       setTimeout(tick, 25).unref()          // yield to in-flight requests between batches
@@ -618,9 +624,40 @@ if (useHttp) {
         active_sessions: sessions.size,
         idle_pending_cleanup: idleCount,
         idle_timeout_ms: SESSION_IDLE_MS,
-        statsEndpoint: '/stats',
+        statsEndpoint: '/stats', pid: process.pid,
       }))
       return
+    }
+
+    const requestUrl = new URL(`http://127.0.0.1${req.url.startsWith('/') ? req.url : '/'}`)
+    const route = requestUrl.pathname
+    if (req.method === 'GET' && (route === '/locations' || route === '/path' || route.startsWith('/path/'))) {
+      const send = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(body))
+      }
+      const auth = resolveHost(req.headers.authorization, HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
+      if (!auth.ok) return send(401, { error: `Unauthorized: ${auth.reason}` })
+      let key
+      if (route !== '/locations') {
+        try {
+          key = (route === '/path' ? requestUrl.searchParams.get('q') || '' : decodeURIComponent(route.slice(6))).trim()
+        } catch {
+          return send(400, { ok: false, error: 'invalid_key' })
+        }
+      }
+      try {
+        const { locations, byKey } = getCachedLocations()
+        if (route === '/locations') {
+          const kind = requestUrl.searchParams.get('kind')
+          return send(200, { ok: true, locations: kind ? locations.filter(row => row.kind === kind) : locations })
+        }
+        const location = byKey.get(key)
+        return location ? send(200, { ok: true, location }) : send(404, { ok: false, error: 'not_found' })
+      } catch (error) {
+        console.error(`[mneme] location lookup failed: ${error.message}`)
+        return send(500, { ok: false, error: 'location_lookup_failed' })
+      }
     }
 
     // ── POST /recall — plain-JSON recall for out-of-process callers ──
@@ -797,6 +834,12 @@ if (useHttp) {
   process.on('SIGINT', () => httpGracefulExit('SIGINT'))
   process.on('SIGTERM', () => httpGracefulExit('SIGTERM'))
   process.on('SIGHUP', () => httpGracefulExit('SIGHUP'))
+  if (process.connected) {
+    process.on('message', message => {
+      if (message?.type === 'shutdown') httpGracefulExit(message.signal)
+    })
+    process.on('disconnect', () => httpGracefulExit('supervisor disconnected'))
+  }
 } else {
   // ── stdio transport (legacy fallback) ────────────────────────
   const stdioServer = createServer()
