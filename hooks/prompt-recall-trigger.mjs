@@ -1,6 +1,8 @@
 // Single source of truth for the UserPromptSubmit recall population.
 // The live hook and its evaluation-set builder both import this module.
 
+const TRIVIAL_ACK_RE = /^(?:好的?|ok(?:ay)?|收到|谢谢|多谢|推进|继续|嗯+|行|可以|明白了?|了解|got it|thanks?|thank you|sure|yep)[\s\p{P}]*$/iu
+
 const TRIGGERS = [
   // How-to / where-is / operations.
   /\bhow\s+(?:to|do|does|can)\b/i,
@@ -20,6 +22,13 @@ const TRIGGERS = [
   /\b(?:daemon|service|process|script|binary|executable)\b/i,
   /\b(?:restart|start|stop|spawn|launch)\b/i,
   /(?:路径|目录|位置|端口|凭证|密钥|环境变量|配置|脚本|工具|命令|启动|重启|守护进程)/,
+]
+
+const DOMAIN_TRIGGERS = [
+  /文案|文风|口播|剧情|世界观|台词|故事|叙事|润色|宣传语|商店页|包装文案|\b(?:copywriting|narrative|worldview|lore|tone)\b/i,
+  /美术|画风|色调|配色|立绘|分镜|构图|场景|视觉|概念图|效果图|材质|\b(?:art\s*style|palette|visual|concept\s*art|storyboard)\b/i,
+  /玩法|机制|关卡|数值|卡牌|棋门|织间|系统设计|游戏设计|命名|起名|定名|策略|战略|定位|路线图|受众|发行|宣发|\b(?:gameplay|mechanic|game\s*design|naming|strategy|roadmap)\b/i,
+  /偏好|风格|口味|审美|原则|红线|标准|验收|要求|拍板|决定|\b(?:preference|aesthetic|guideline|standard)\b/i,
 ]
 
 // UserPromptSubmit carries more than what the user typed. In Claude Code,
@@ -44,9 +53,32 @@ export function userPromptText(raw) {
 }
 
 export function shouldTriggerPromptRecall(prompt) {
-  if (!prompt || prompt.length < 4) return false
+  if (typeof prompt !== 'string' || !prompt || TRIVIAL_ACK_RE.test(prompt.trim())) return false
   if (prompt.length > 1500) return false
-  return TRIGGERS.some((re) => re.test(prompt))
+  return DOMAIN_TRIGGERS.some(re => re.test(prompt)) || (prompt.length >= 4 && TRIGGERS.some(re => re.test(prompt)))
+}
+
+const ASCII_WORD = /[a-z0-9]/
+
+export function matchLocationsInPrompt(prompt, locations, { limit = 5 } = {}) {
+  if (typeof prompt !== 'string' || limit <= 0) return []
+  const text = prompt.normalize('NFKC').toLowerCase()
+  const matches = new Map()
+  for (const location of locations) {
+    for (const value of [location.name, ...(location.aliases || [])]) {
+      if (typeof value !== 'string') continue
+      const key = value.normalize('NFKC').toLowerCase().trim()
+      if (key.length < 2 || key.length <= (matches.get(location.name)?.length || 0)) continue
+      const ascii = /^[\x00-\x7f]+$/.test(key)
+      for (let at = text.indexOf(key); at !== -1; at = text.indexOf(key, at + 1)) {
+        if (ascii && ((ASCII_WORD.test(key[0]) && ASCII_WORD.test(text[at - 1] || ''))
+          || (ASCII_WORD.test(key.at(-1)) && ASCII_WORD.test(text[at + key.length] || '')))) continue
+        matches.set(location.name, { location, length: key.length })
+        break
+      }
+    }
+  }
+  return [...matches.values()].sort((a, b) => b.length - a.length).slice(0, limit).map(match => match.location)
 }
 
 // Automatic injection needs a query anchor in each hit. Several FTS results

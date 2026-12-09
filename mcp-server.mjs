@@ -53,6 +53,8 @@ import { parseHostTokens, resolveAuthMode, resolveHost } from './auth.mjs'
 import { repairTagLeak } from './tag-leak-repair.mjs'
 import { recallClaudeMarkdownMemory } from './lib/claude-markdown-memory.mjs'
 import { loadMnemeEnv } from './mneme-env.mjs'
+import { blockedPersonalResult, enforcePrivacyPolicy, federatedPersonalRecall } from './lib/personal-federation.mjs'
+import { matchLocationsInPrompt } from './hooks/prompt-recall-trigger.mjs'
 
 // ── Load .env.local BEFORE initMemory() ────────────────────────────────
 // The MCP server is often spawned by a supervisor (watchdog / launcher) that
@@ -131,7 +133,36 @@ if (QUARANTINE_HOSTS.size > 0) {
   console.error(`[mneme] quarantine: hosts=[${[...QUARANTINE_HOSTS].join(', ')}], reviewer=${PRIMARY_HOST}`)
 }
 
-// ── Factory: each call returns a fresh McpServer with all 4 tools registered ──
+const privacyFields = [
+  ['namespace', ['namespace'], 'x-memory-namespace'],
+  ['channelContext', ['channel_context', 'channelContext'], 'x-channel-context'],
+  ['callerRole', ['caller_role', 'callerRole'], 'x-caller-role'],
+]
+
+function requestPrivacy(req, params, body = {}) {
+  const context = {}
+  for (const [key, aliases, header] of privacyFields) {
+    const values = [...(req.headersDistinct[header] || [])]
+    for (const alias of aliases) {
+      values.push(...params.getAll(alias))
+      if (Object.hasOwn(body, alias)) values.push(body[alias])
+    }
+    for (const value of values) {
+      const policy = enforcePrivacyPolicy({ [key]: value })
+      if (policy.reason === 'untrusted_context') return { policy }
+      // Restrictive metadata wins across aliases, headers and body fields.
+      if (!(key in context) || !policy.allowed) context[key] = value
+    }
+  }
+  return { context, policy: enforcePrivacyPolicy(context) }
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+
+// ── Factory: each call returns a fresh McpServer ──
 // Why factory: HTTP stateful multi-client mode requires per-session McpServer
 // (SDK design: transport ↔ server is 1:1, sharing tool registry across transports
 // is unsafe). Stdio mode also calls createServer() once for symmetry.
@@ -167,6 +198,23 @@ function createServer(hostId = DEFAULT_HOST) {
       }
       return { content: [{ type: 'text', text: ctx }] }
     }
+  )
+
+  s.tool(
+    'recall_personal_federated',
+    'Search personal mneme and native Markdown memories read-only. Returns provenance, registered locations and contradiction flags.',
+    {
+      query: z.string().min(1).max(500),
+      limit: z.number().int().min(1).max(20).optional().default(8),
+      namespace: z.enum(['personal', 'team', 'all']).optional(),
+      channel_context: z.enum(['local_session', 'dm_owner', 'group_chat', 'team_only']).optional(),
+      caller_role: z.string().optional(),
+      sources: z.array(z.enum(['mneme', 'claude_md', 'codex_md'])).optional(),
+    },
+    async ({ channel_context, caller_role, ...opts }) => {
+      const result = await federatedPersonalRecall({ ...opts, channelContext: channel_context, callerRole: caller_role })
+      return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] }
+    },
   )
 
   // ── Tool: recall_claude_memory ──────────────────────────────
@@ -623,6 +671,8 @@ if (useHttp) {
       }
       const auth = resolveHost(req.headers.authorization, HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
       if (!auth.ok) return send(401, { error: `Unauthorized: ${auth.reason}` })
+      const { policy } = requestPrivacy(req, requestUrl.searchParams)
+      if (!policy.allowed) return send(policy.status, blockedPersonalResult(policy))
       let key
       if (route !== '/locations') {
         try {
@@ -670,7 +720,7 @@ if (useHttp) {
       return
     }
 
-    if (req.url === '/recall' && req.method === 'POST') {
+    if ((route === '/recall' || route === '/federated-recall') && req.method === 'POST') {
       const auth = resolveHost(req.headers['authorization'], HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
       if (!auth.ok) {
         res.writeHead(401, { 'Content-Type': 'application/json' })
@@ -687,14 +737,16 @@ if (useHttp) {
       })
       req.on('end', async () => {
         if (tooBig) return
+        let p
+        try { p = JSON.parse(body || '{}') } catch { return sendJson(res, 400, { error: 'invalid_json' }) }
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return sendJson(res, 400, { error: 'invalid_json' })
+        const { context, policy } = requestPrivacy(req, requestUrl.searchParams, p)
+        if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
         try {
-          const p = JSON.parse(body || '{}')
           if (typeof p.query !== 'string') {
-            res.writeHead(400, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ error: 'query (string) is required' }))
-            return
+            return sendJson(res, 400, { error: 'query (string) is required' })
           }
-          const result = await recallForClients({
+          const options = {
             query: p.query,
             limit: Number.isFinite(p.limit) ? p.limit : 10,
             minImportance: Number.isFinite(p.min_importance) ? p.min_importance : 0,
@@ -710,12 +762,21 @@ if (useHttp) {
             // it is, but the host comes from the token, never from the body.
             source: typeof p.source === 'string' ? p.source.slice(0, 64) : 'http',
             sessionId: typeof p.session_id === 'string' ? p.session_id.slice(0, 128) : null,
-          })
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify(result))
+          }
+          const includeLocations = p.include_locations !== false
+          if (route === '/federated-recall' || p.federated === true) {
+            const result = await federatedPersonalRecall({
+              ...options, ...context, sources: p.sources, includeLocations,
+              mnemeRecallFn: request => recallForClients({ ...options, ...request }),
+            })
+            return sendJson(res, result.status, result)
+          }
+          const result = await recallForClients(options)
+          if (includeLocations) result.locations = matchLocationsInPrompt(p.query, getCachedLocations().locations)
+          sendJson(res, 200, result)
         } catch (e) {
-          res.writeHead(500, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: e.message }))
+          console.error(`[mneme] recall failed: ${e.message}`)
+          sendJson(res, 500, { error: 'recall_failed' })
         }
       })
       return
@@ -734,6 +795,9 @@ if (useHttp) {
           res.end(`Unauthorized: ${auth.reason}`)
           return
         }
+
+        const { policy } = requestPrivacy(req, requestUrl.searchParams)
+        if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
 
         const sessionId = req.headers['mcp-session-id']
         let entry = sessionId ? sessions.get(sessionId) : null
@@ -790,8 +854,9 @@ if (useHttp) {
   })
 
   httpServer.listen(PORT, HOST, () => {
-    console.error(`[mneme] HTTP MCP server listening on http://${HOST}:${PORT}/mcp (PID ${process.pid})`)
-    console.error(`[mneme] Health: http://${HOST}:${PORT}/health`)
+    const port = httpServer.address().port
+    console.error(`[mneme] HTTP MCP server listening on http://${HOST}:${port}/mcp (PID ${process.pid})`)
+    console.error(`[mneme] Health: http://${HOST}:${port}/health`)
     console.error(`[mneme] Session idle cleanup: ${SESSION_IDLE_MS / 60000}min timeout, scan every ${SESSION_CLEANUP_INTERVAL_MS / 1000}s`)
   })
 

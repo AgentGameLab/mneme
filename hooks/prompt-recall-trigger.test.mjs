@@ -1,7 +1,33 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { shouldTriggerPromptRecall } from './prompt-recall-trigger.mjs'
+import { matchLocationsInPrompt, shouldTriggerPromptRecall } from './prompt-recall-trigger.mjs'
+
+test('creative and founder domains trigger recall while pure acknowledgements do not', () => {
+  for (const prompt of ['文案风格怎么定', '美术色调和概念图怎么验收', '游戏玩法设计和卡牌机制', '新项目命名策略', 'A梦对视觉验收的偏好标准', '文案']) {
+    assert.equal(shouldTriggerPromptRecall(prompt), true, prompt)
+  }
+  for (const prompt of ['好的', 'ok', '收到', '谢谢', '推进', '嗯嗯', 'got it', '可以，谢谢', '继续', 'OK!']) {
+    assert.equal(shouldTriggerPromptRecall(prompt), false, prompt)
+  }
+})
+
+test('location aliases use separator boundaries, longest match and name deduplication', t => {
+  const db = { name: 'storage', path: '/fixture/db', aliases: ['db', '数据库'] }
+  const design = { name: 'design', path: '/fixture/design', aliases: ['美术资产'] }
+  const locations = [db, design, { ...design, aliases: ['美术'] }]
+  assert.deepEqual(matchLocationsInPrompt('debug build', locations), [])
+  assert.deepEqual(matchLocationsInPrompt('打开 db_tools 或美术资产库', locations), [design, db])
+  assert.deepEqual(matchLocationsInPrompt('数据库和美术资产', locations, { limit: 1 }), [design])
+  const larger = [...locations, ...Array.from({ length: 250 }, (_, i) => ({ name: `work-${i}`, aliases: [`key-${i}`] }))]
+  matchLocationsInPrompt('打开 db_tools', larger)
+  const start = performance.now()
+  const result = matchLocationsInPrompt('打开 db_tools', larger)
+  const tookMs = performance.now() - start
+  assert.deepEqual(result, [db])
+  assert.ok(tookMs < 1, `matching took ${tookMs} ms`)
+  t.diagnostic(`253 locations matched in ${tookMs.toFixed(3)} ms`)
+})
 
 test('memory diagnostics reach the live prompt hook', () => {
   assert.equal(

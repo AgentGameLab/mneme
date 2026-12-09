@@ -227,17 +227,24 @@ process.stdin.on('end', async () => {
   if (!recalled || !Array.isArray(recalled.hits)) process.exit(0)
 
   const hits = selectPromptRecallHits(query, recalled.hits, CFG.maxVecDistance)
-  if (hits.length === 0) process.exit(0)
-
   const injected = loadInjected(sessionId)
-  const fresh = hits.filter(h => !injected.has(h.id))
-  if (fresh.length === 0) process.exit(0)
-
-  const top = fresh.slice(0, 3)
-  const additionalContext =
+  const top = hits.filter(h => !injected.has(h.id)).slice(0, 3)
+  const sections = []
+  if (top.length) sections.push(
     `🧠 [mneme recall] Your prompt overlaps with ${top.length} stored memories (importance ≥ ${CFG.minImportance}). ` +
     `Skim them before grepping or guessing — if something is stale, tell the user which id to supersede.\n\n` +
-    top.map(formatHit).join('\n\n')
+    top.map(formatHit).join('\n\n'))
+
+  const locations = []
+  for (const row of Array.isArray(recalled.locations) ? recalled.locations : []) {
+    if (typeof row?.name !== 'string' || typeof row.path !== 'string') continue
+    const key = `loc:${row.name}`
+    if (injected.has(key)) continue
+    injected.add(key)
+    locations.push(`- ${row.name}: ${row.path}`)
+  }
+  if (locations.length) sections.push(`📍 [mneme locations]\n${locations.join('\n')}`)
+  if (!sections.length) process.exit(0)
 
   for (const h of top) injected.add(h.id)
   saveInjected(sessionId, injected)
@@ -245,7 +252,7 @@ process.stdin.on('end', async () => {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext,
+      additionalContext: sections.join('\n\n'),
     },
   }))
   process.exit(0)

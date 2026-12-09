@@ -5,12 +5,13 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 test('health reports the package version', async t => {
   const root = await mkdtemp(join(tmpdir(), 'mneme-version-'))
   const port = 19000 + Math.floor(Math.random() * 1000)
-  const child = spawn(process.execPath, ['mcp-server.mjs', '--transport=http', `--port=${port}`], {
-    cwd: import.meta.dirname,
+  const server = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
+  const child = spawn(process.execPath, [server, '--transport=http', `--port=${port}`], {
     env: { ...process.env, TOKENMEM_DB_PATH: join(root, 'test.db') },
     stdio: 'ignore',
   })

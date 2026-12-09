@@ -1010,7 +1010,7 @@ export async function recallForClients(o = {}) {
   // enough — the filters are not silently truncating the eligible set.
   const candidatePoolSize = (minImportance > 0 || levels.length > 0) ? Math.max(limit * 3, 30) : limit
 
-  let memories = await recallMemoriesHybrid({
+  const options = {
     query,
     limit: candidatePoolSize,
     _source: o.source || 'unknown',
@@ -1022,7 +1022,12 @@ export async function recallForClients(o = {}) {
     // for the rows actually returned, same contract as buildMemoryContext
     // (#7). Without this every candidate got +1 per hook call.
     _deferAccessBump: true,
-  })
+    _readOnly: o.readOnly === true,
+    suppressMiss: o.readOnly === true,
+  }
+  let memories = options._readOnly && !_db
+    ? readOnly(resolveDbPath(), [], db => recallMemories({ ...options, _db: db }))
+    : await recallMemoriesHybrid(options)
 
   // Capture the trace BEFORE the filters. recallTrace rides on the returned
   // array as a non-enumerable property, and Array.prototype.filter builds a new
@@ -1051,7 +1056,7 @@ export async function recallForClients(o = {}) {
   }
   memories = memories.slice(0, limit)
 
-  if (memories.length > 0) {
+  if (!options._readOnly && memories.length > 0) {
     try {
       const now = Date.now()
       const stmt = getMemoryWriteDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
@@ -1070,6 +1075,7 @@ export async function recallForClients(o = {}) {
     tags: Array.isArray(m.tags) ? m.tags : [],
     score: typeof m.score === 'number' ? m.score : null,
     created_at: m.created_at,
+    ...(options._readOnly ? { updated_at: m.updated_at } : {}),
     recall_sources: Array.isArray(m.recall_sources) ? m.recall_sources : [],
     vec_distance: typeof m.vec_distance === 'number' ? m.vec_distance : null,
   }))
@@ -1084,7 +1090,7 @@ export async function recallForClients(o = {}) {
     effective_limit: effectiveLimit,
     candidate_limit: trace?.candidateLimit ?? candidatePoolSize,
     capped: limit > effectiveLimit,
-    trace_id: trace?.traceId ?? null,
+    trace_id: options._readOnly ? null : trace?.traceId ?? null,
   }
 }
 
@@ -1894,7 +1900,7 @@ export function validateMemoryReferences(text, traceId) {
  * @returns {Array}
  */
 export function recallMemories(opts = {}) {
-  const db = getMemoryWriteDb()
+  const db = opts._db || getMemoryWriteDb()
   const { query: queryText, types, categories, tags, minImportance, limit: requestedLimit = 10 } = opts
   const parsedPoolLimit = Number.parseInt(requestedLimit, 10)
   const budget = opts._candidatePool
@@ -2133,7 +2139,7 @@ export function recallMemories(opts = {}) {
   // migration 003: surfaced_random — when result < limit, 25% chance of pulling
   // 1-3 records from the cold pool (30d untouched AND decay >= 0.3 — see selectColdPoolCandidates)
   // Skipped when called internally by recallMemoriesHybrid (avoid double-surfacing)
-  if (!opts._internal && queryText && result.length < limit) {
+  if (!opts._readOnly && !opts._internal && queryText && result.length < limit) {
     const surfaced = surfaceRandomMemories(db, result.map(r => r.rowid), limit - result.length, now)
     if (surfaced.length > 0) result = result.concat(surfaced)
   }
@@ -2165,7 +2171,7 @@ export function recallMemories(opts = {}) {
     dropped: Math.max(0, filtered.length - result.length),
     effectiveLimit: limit,
   })
-  if (ownsTrace) persistRecallTrace(trace, result.map(row => row.rowid))
+  if (ownsTrace && !opts._readOnly) persistRecallTrace(trace, result.map(row => row.rowid))
   return attachRecallTrace(result, trace)
 }
 
@@ -2253,7 +2259,7 @@ export async function recallMemoriesHybrid(opts = {}) {
   // believing they were on the hybrid path — same rowids, same order, ~2ms, no
   // network. Surface the reason instead: warn once per process per reason, and
   // tag the returned array so callers can assert on it.
-  const vectorReady = queryText && _embeddingConfig && ensureVectorTable(getDb())
+  const vectorReady = queryText && _embeddingConfig && (opts._readOnly ? vecTables.has(_db) : ensureVectorTable(getDb()))
   if (!vectorReady) {
     const reason = !queryText
       ? 'no-query'
@@ -2483,7 +2489,7 @@ export async function recallMemoriesHybrid(opts = {}) {
   let result = merged.slice(0, limit)
 
   // migration 003: surfaced_random — when hybrid result < limit, 25% chance of cold pool surface
-  if (result.length < limit) {
+  if (!opts._readOnly && result.length < limit) {
     const surfaced = surfaceRandomMemories(db, result.map(r => r.rowid), limit - result.length, now)
     if (surfaced.length > 0) result = result.concat(surfaced)
   }
@@ -2510,7 +2516,7 @@ export async function recallMemoriesHybrid(opts = {}) {
     dropped: Math.max(0, merged.length - result.length),
     effectiveLimit: limit,
   })
-  if (ownsTrace) persistRecallTrace(trace, result.map(row => row.rowid))
+  if (ownsTrace && !opts._readOnly) persistRecallTrace(trace, result.map(row => row.rowid))
   const out = attachRecallTrace(result, trace)
   if (embedTimedOut && Array.isArray(out)) {
     // Non-enumerable, matching the early-bail branch: invisible to
@@ -3713,7 +3719,11 @@ function getLocationWriteDb() {
   return db
 }
 
-export function getCachedLocations() {
+export function getCachedLocations({ readOnly: readOnlyLocations = false } = {}) {
+  if (readOnlyLocations && !_db) {
+    const locations = readOnly(resolveDbPath(), [], db => listLocations({ db }))
+    return { locations }
+  }
   const db = getDb()
   const version = db.pragma('data_version', { simple: true })
   if (locationCache?.version === version) return locationCache
@@ -4114,6 +4124,17 @@ if (_isMain) {
   // v2.7: --health and --surface-cold are readonly by contract. Dispatch them
   // BEFORE initMemory() so we never trigger schema migrations against the
   // caller's DB (and never touch a `getDb()` mutable handle downstream).
+  if (hasFlag('--consolidate-fast')) {
+    try {
+      const { runHygieneCli } = await import('./scripts/personal-hygiene.mjs')
+      runHygieneCli(args.filter(arg => arg !== '--consolidate-fast'))
+    } catch (error) {
+      process.stderr.write(`Error: ${error.message}\n`)
+      process.exitCode = 1
+    }
+    return
+  }
+
   if (hasFlag('--health')) {
     const mh = await import('./memory-health.mjs')
     const opts = {
@@ -4648,6 +4669,7 @@ if (_isMain) {
         '  node index.mjs --surface-cold            Surface cold-pool candidates (readonly)',
         '    [--days 30] [--min-importance 8] [--limit 20] [--format text|json]',
         '  node index.mjs --consolidate             Nightly pipeline: expire + decay + level-migrate',
+        '  node index.mjs --consolidate-fast        Deterministic hygiene [--dry-run | --apply] [--format json|text]',
         '    [--dry-run] [--decay-tau-hours 24] [--level-limit 30] [--level-anchor PATH]',
         '    [--skip-decay | --skip-expire | --skip-level-migrate]',
         '  node index.mjs --set-path <name> <path>  Register a path alias (kind: dir/file/glob_root/executable/url/other)',
