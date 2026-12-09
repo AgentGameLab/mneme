@@ -47,12 +47,16 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ data: [{ embedding: new Array(DIM).fill(0.001) }] }))
   }
   if (mode === 'fast') answer()
-  else setTimeout(answer, STALL_MS).unref()
+  else {
+    const timer = setTimeout(answer, STALL_MS).unref()
+    res.once('close', () => clearTimeout(timer))
+  }
 })
 await new Promise(r => server.listen(0, '127.0.0.1', r))
 
 process.env.EMBEDDING_API_BASE_URL = `http://127.0.0.1:${server.address().port}`
 process.env.EMBEDDING_API_KEY = 'test-key'
+process.env.EMBEDDING_MODEL = 'fixture-embedding'
 process.env.EMBEDDING_DIMENSION = String(DIM)
 process.env.EMBEDDING_TIMEOUT_MS = String(TIMEOUT_MS)
 
@@ -169,8 +173,11 @@ if (rows?._degradeReason === 'vec-extension-not-loaded') {
   ok('stats expose the memo size', getEmbeddingStats().memoSize >= 2)
 }
 
-server.close()
+await new Promise(resolve => {
+  server.close(resolve)
+  server.closeAllConnections()
+})
 closeMemory()
 
 console.log(`\n${fail ? 'FAIL' : 'PASS'}: ${pass} passed / ${fail} failed`)
-process.exit(fail ? 1 : 0)
+process.exitCode = fail ? 1 : 0

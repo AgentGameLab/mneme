@@ -25,6 +25,7 @@ import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { applyMetaGate } from './meta-gate.mjs'
 import { parseTemporalWindow } from './lib/temporal-parser.mjs'
+import { resolveSharedEmbeddingConfig } from './lib/embed-cache.mjs'
 import { expandRecallQuery } from './query-rewrite.mjs'
 import { checkSupersedeShrink } from './high-signal-tokens.mjs'
 import { HOST_LABEL_RE } from './auth.mjs'
@@ -97,7 +98,7 @@ let _entityCacheSig = ''       // cheap change signature (count:maxId) — refre
 const simpleConnections = new WeakMap()
 const jiebaConnections = new WeakMap()
 const vecConnections = new WeakMap()
-const vecTables = new WeakSet()
+const vecTableDimensions = new WeakMap()
 export const CURRENT_SCHEMA_VERSION = 14
 const _hybridDegradeWarned = new Set()  // warn once per reason, not once per recall
 let _lastRecallTraceSweepAt = 0
@@ -159,14 +160,24 @@ export function ensureVecExtension(db) {
   return loaded
 }
 
-function ensureVectorTable(db) {
-  if (vecTables.has(db)) return true
-  const dim = _embeddingConfig?.dimension
+function readVectorTableDimension(db) {
+  if (vecTableDimensions.has(db)) return vecTableDimensions.get(db)
+  if (!ensureVecExtension(db)) return null
+  const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'memories_vec'").pluck().get()
+  const dim = Number(/\bembedding\s+FLOAT\[(\d+)\]/i.exec(sql ?? '')?.[1])
+  if (!dim) return null
+  vecTableDimensions.set(db, dim)
+  return dim
+}
+
+function ensureVectorTable(db, dim = _embeddingConfig?.dimension) {
+  const stored = readVectorTableDimension(db)
+  if (stored != null) return dim == null || stored === dim
   if (!Number.isSafeInteger(dim) || dim <= 0 || !ensureVecExtension(db)) return false
   db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
     memory_rowid INTEGER PRIMARY KEY, embedding FLOAT[${dim}]
   )`)
-  vecTables.add(db)
+  vecTableDimensions.set(db, dim)
   return true
 }
 
@@ -587,17 +598,25 @@ function migrateMemorySchema(db) {
 }
 
 function configureMemory() {
-  _embeddingConfig = process.env.EMBEDDING_API_BASE_URL && process.env.EMBEDDING_API_KEY ? {
-    baseUrl: process.env.EMBEDDING_API_BASE_URL,
-    apiKey: process.env.EMBEDDING_API_KEY,
-    model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small',
-    dimension: parseInt(process.env.EMBEDDING_DIMENSION || '1536', 10),
-  } : null
+  const config = resolveSharedEmbeddingConfig({
+    ...process.env,
+    EMBEDDING_BASE_URL: process.env.EMBEDDING_BASE_URL ?? process.env.EMBEDDING_API_URL ?? process.env.EMBEDDING_API_BASE_URL,
+  })
+  if (config.failedLoud && !_hybridDegradeWarned.has(config.code)) {
+    _hybridDegradeWarned.add(config.code)
+    log(`${config.code}: ${config.error}`)
+  }
+  _embeddingConfig = config.configured ? { ...config, dimension: config.dim } : null
   _entityLlmConfig = process.env.ENTITY_LLM_API_BASE_URL && process.env.ENTITY_LLM_API_KEY ? {
     baseUrl: process.env.ENTITY_LLM_API_BASE_URL,
     apiKey: process.env.ENTITY_LLM_API_KEY,
     model: process.env.ENTITY_LLM_MODEL || 'gpt-4o-mini',
   } : null
+}
+
+export function getEmbeddingConfig() {
+  const { baseHost = null, model = null, dim = null } = _embeddingConfig ?? {}
+  return { configured: !!_embeddingConfig, baseHost, model, dim }
 }
 
 // ── Embedding (Optional) ────────────────────────────────────
@@ -684,15 +703,16 @@ export async function generateEmbedding(text, { signalTimeout = false, timeoutMs
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${_embeddingConfig.apiKey}`,
+        ...(_embeddingConfig.apiKey ? { Authorization: `Bearer ${_embeddingConfig.apiKey}` } : {}),
       },
       body: JSON.stringify({
         model: _embeddingConfig.model,
         input,
-        dimensions: _embeddingConfig.dimension,
+        dimensions: _embeddingConfig.dimension ?? undefined,
         encoding_format: 'float',
       }),
       signal: AbortSignal.timeout(effectiveTimeout),
+      redirect: 'error',
     })
     const data = await res.json()
     const vec = data?.data?.[0]?.embedding || null
@@ -856,7 +876,7 @@ export async function extractMissingEntities(limit = 100, concurrency = 8) {
 /**
  * Cosine similarity (application-layer computation)
  */
-function cosineSimilarity(a, b) {
+export function cosineSimilarity(a, b) {
   if (!a || !b || a.length !== b.length) return 0
   let dotProduct = 0, normA = 0, normB = 0
   for (let i = 0; i < a.length; i++) {
@@ -1012,6 +1032,7 @@ export async function recallForClients(o = {}) {
 
   const options = {
     query,
+    ...(Object.hasOwn(o, 'queryEmbedding') ? { queryEmbedding: o.queryEmbedding } : {}),
     limit: candidatePoolSize,
     _source: o.source || 'unknown',
     _sessionId: o.sessionId || null,
@@ -1078,6 +1099,7 @@ export async function recallForClients(o = {}) {
     ...(options._readOnly ? { updated_at: m.updated_at } : {}),
     recall_sources: Array.isArray(m.recall_sources) ? m.recall_sources : [],
     vec_distance: typeof m.vec_distance === 'number' ? m.vec_distance : null,
+    ...(o.includeVectors ? { _vector: decodeVector(m.content_vector) } : {}),
   }))
 
   // Capacity signals: a caller passing limit 50 needs to know it got 20 back
@@ -1568,7 +1590,7 @@ function cosineSim(a, b) {
   return (na && nb) ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0
 }
 function findNearDuplicates(db, embedding, excludeId, { topK = 5, threshold = 0.92 } = {}) {
-  if (!embedding || !ensureVectorTable(db)) return []
+  if (!embedding || !ensureVectorTable(db, embedding.length)) return []
   let cands
   try {
     // superseded_by IS NULL matters here, not just deleted_at: storeMemory sets
@@ -1627,7 +1649,7 @@ export async function storeMemoryAsync(mem, opts = {}) {
     } catch {}
 
     // Sync to sqlite-vec virtual table (for KNN queries)
-    if (ensureVectorTable(db)) {
+    if (ensureVectorTable(db, embedding.length)) {
       try {
         db.prepare(`INSERT OR REPLACE INTO memories_vec(memory_rowid, embedding) VALUES (?, ?)`)
           .run(BigInt(id), new Float32Array(embedding))
@@ -1740,15 +1762,17 @@ export async function embedMissingVectors(limit = 200) {
     LIMIT ?
   `).all(limit)
   if (rows.length === 0) return { scanned: 0, embedded: 0, failed: 0 }
-  const dim = _embeddingConfig.dimension
+  let dim = _embeddingConfig.dimension ?? readVectorTableDimension(db)
   const updateStmt = db.prepare(`UPDATE memories SET content_vector = ? WHERE rowid = ?`)
   let embedded = 0, failed = 0
   for (const row of rows) {
     try {
       const vec = await generateEmbedding(row.content)
-      if (!vec || vec.length !== dim) { failed++; continue }  // 维度不符 → 拒绝写脏向量
-      updateStmt.run(encodeVector(vec), row.rowid)
-      if (ensureVectorTable(db)) {
+      const blob = encodeVector(vec)
+      if (!blob || (dim != null && vec.length !== dim)) { failed++; continue }
+      dim ??= vec.length
+      updateStmt.run(blob, row.rowid)
+      if (ensureVectorTable(db, dim)) {
         try {
           db.prepare(`INSERT OR REPLACE INTO memories_vec(memory_rowid, embedding) VALUES (?, ?)`)
             .run(BigInt(row.rowid), new Float32Array(vec))
@@ -2259,13 +2283,19 @@ export async function recallMemoriesHybrid(opts = {}) {
   // believing they were on the hybrid path — same rowids, same order, ~2ms, no
   // network. Surface the reason instead: warn once per process per reason, and
   // tag the returned array so callers can assert on it.
-  const vectorReady = queryText && _embeddingConfig && (opts._readOnly ? vecTables.has(_db) : ensureVectorTable(getDb()))
+  const supplied = Object.hasOwn(opts, 'queryEmbedding')
+  const given = opts.queryEmbedding
+  const usable = (Array.isArray(given) || given instanceof Float32Array) && given.length > 0 && given.every(Number.isFinite)
+  const vectorDb = queryText && (supplied ? usable : _embeddingConfig) &&
+    (opts._readOnly ? _db : getDb())
+  const storedDim = vectorDb && ((supplied || opts._readOnly || ensureVectorTable(vectorDb)) && readVectorTableDimension(vectorDb))
+  const vectorReady = storedDim && (supplied ? storedDim === given.length :
+    (_embeddingConfig.dimension == null || storedDim === _embeddingConfig.dimension))
   if (!vectorReady) {
-    const reason = !queryText
-      ? 'no-query'
-      : !_embeddingConfig
-        ? 'no-embedding-config (did you load .env.local and call initMemory()?)'
-        : 'vec-extension-not-loaded'
+    let reason = 'vec-extension-not-loaded'
+    if (!queryText) reason = 'no-query'
+    else if (supplied) reason = 'shared-vector-unavailable'
+    else if (!_embeddingConfig) reason = 'no-embedding-config (did you load .env.local and call initMemory()?)'
     if (queryText && !_hybridDegradeWarned.has(reason)) {
       _hybridDegradeWarned.add(reason)
       log(`recallMemoriesHybrid degraded to FTS-only: ${reason}`)
@@ -2323,7 +2353,7 @@ export async function recallMemoriesHybrid(opts = {}) {
     ? Math.max(200, Math.floor(opts.deadlineMs) - 150)
     : null
   const [rawEmbedding, ftsRows] = await Promise.all([
-    generateEmbedding(queryText, { signalTimeout: true, timeoutMs: embedTimeoutMs, memo: true }),
+    supplied ? given : generateEmbedding(queryText, { signalTimeout: true, timeoutMs: embedTimeoutMs, memo: true }),
     Promise.resolve(recallMemories({
       ...opts,
       limit: candidateLimit,
@@ -2338,7 +2368,7 @@ export async function recallMemoriesHybrid(opts = {}) {
   // the result sees one consistent story instead of a silently vector-less
   // "hybrid" answer. Silent degradation is the failure this guards against.
   const embedTimedOut = rawEmbedding === EMBED_TIMEOUT
-  const queryEmbedding = embedTimedOut ? null : rawEmbedding
+  const queryEmbedding = rawEmbedding?.length === storedDim ? rawEmbedding : null
 
   // Vector path: KNN top N
   let vecRows = []
@@ -4087,7 +4117,7 @@ if (_isMain) {
   // had never actually run hybrid). Only fills vars that are not already set.
   try {
     const envFile = resolve(__dirname, '..', '.env.local')
-    if ((!locationOnly || !process.env.TOKENMEM_DB_PATH) && existsSync(envFile)) {
+    if (process.env.MNEME_LOAD_ENV_FILE !== '0' && (!locationOnly || !process.env.TOKENMEM_DB_PATH) && existsSync(envFile)) {
       for (const line of readFileSync(envFile, 'utf-8').split('\n')) {
         const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
         if (m && process.env[m[1]] == null) process.env[m[1]] = m[2].trim()

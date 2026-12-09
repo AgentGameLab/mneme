@@ -31,6 +31,7 @@ Object.assign(process.env, {
   TOKENMEM_CONV_DB_PATH: '',
   EMBEDDING_API_BASE_URL: `http://127.0.0.1:${embed.address().port}/v1`,
   EMBEDDING_API_KEY: 'fixture',
+  EMBEDDING_MODEL: 'fixture-embedding',
   EMBEDDING_DIMENSION: '3',
   MNEME_AUTH: 'enforce',
   MNEME_HOST_TOKENS: 'cc=fixture',
