@@ -18,6 +18,7 @@ import { detectBlindspot, detectBrokenLocations } from './memory-health.mjs'
 const root = mkdtempSync(join(tmpdir(), 'mneme-w08-lazy-'))
 const dbPath = join(root, 'main.db')
 const indexPath = fileURLToPath(new URL('./index.mjs', import.meta.url))
+const serverPath = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
 const hasVec = existsSync(new URL('./lib/sqlite-vec-windows-x64/vec0.dll', import.meta.url)) && process.platform === 'win32'
 const embed = http.createServer((req, res) => {
   req.resume()
@@ -81,7 +82,7 @@ try {
     [['--surface-cold'], 'READ-ONLY'],
   ]
   for (const [args, expected] of checks) {
-    const run = cli(['--import', pathToFileURL(probe).href, 'index.mjs', ...args])
+    const run = cli(['--import', pathToFileURL(probe).href, indexPath, ...args])
     assert.equal(run.status, 0, run.stderr)
     assert.ok(run.stdout.includes(expected), run.stdout)
   }
@@ -144,7 +145,7 @@ try {
   await once(socket, 'listening')
   const port = socket.address().port
   await new Promise(resolve => socket.close(resolve))
-  server = spawn(process.execPath, ['mcp-server.mjs', '--transport=http', `--port=${port}`], {
+  server = spawn(process.execPath, [serverPath, '--transport=http', `--port=${port}`], {
     env: process.env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true,
   })
   let stderr = ''
@@ -178,10 +179,10 @@ try {
   }
   samples.sort((a, b) => a - b)
   console.log(`GET /path?q=asset%2Froot (20 warm round trips): p50=${samples[9].toFixed(2)} ms p95=${samples[18].toFixed(2)} ms max=${samples[19].toFixed(2)} ms`)
-  const changed = cli(['--import', pathToFileURL(probe).href, 'index.mjs', '--set-path', '素材', join(root, 'changed'), '--force'])
+  const changed = cli(['--import', pathToFileURL(probe).href, indexPath, '--set-path', '素材', join(root, 'changed'), '--force'])
   assert.equal(changed.status, 0, changed.stderr)
   assert.equal((await call('/path?q=asset%2Froot')).body.location.path, join(root, 'changed'))
-  const deleted = cli(['--import', pathToFileURL(probe).href, 'index.mjs', '--delete-path', '素材'])
+  const deleted = cli(['--import', pathToFileURL(probe).href, indexPath, '--delete-path', '素材'])
   assert.equal(deleted.status, 0, deleted.stderr)
   assert.equal((await call('/path?q=asset%2Froot')).status, 404)
   const response = await fetch(url + '/recall', {

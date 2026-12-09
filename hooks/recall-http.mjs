@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { dirname, resolve } from 'node:path'
@@ -14,7 +14,18 @@ function warnFallback({ stateDir, httpUrl }, home, body, err) {
   let fd
   try {
     mkdirSync(stateDir, { recursive: true })
-    fd = openSync(lock, 'wx')
+    try {
+      fd = openSync(lock, 'wx')
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      try {
+        if (Date.now() - statSync(lock).mtimeMs <= 30_000) return
+        unlinkSync(lock)
+      } catch (reclaimError) {
+        if (reclaimError.code !== 'ENOENT') throw reclaimError
+      }
+      fd = openSync(lock, 'wx')
+    }
     const now = Date.now()
     let last = 0
     try { last = Number(readFileSync(state, 'utf8')) } catch (error) {

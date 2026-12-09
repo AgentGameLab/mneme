@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
 import {
   closeMemory, ensureSimpleExtension, getMemoryStats, getRecentConversations,
@@ -13,12 +14,13 @@ import {
 const root = mkdtempSync(join(tmpdir(), 'mneme-w08-split-'))
 const main = join(root, 'main.db')
 const cold = join(root, 'conversations.db')
+const splitScript = fileURLToPath(new URL('./scripts/split-conversations-db.mjs', import.meta.url))
 process.env.TOKENMEM_DB_PATH = main
 process.env.TOKENMEM_CONV_DB_PATH = ''
 process.env.EMBEDDING_API_KEY = ''
 
 function run(...flags) {
-  const args = ['scripts/split-conversations-db.mjs', '--source', main, '--target-dir', root, ...flags]
+  const args = [splitScript, '--source', main, '--target-dir', root, ...flags]
   return spawnSync(process.execPath, args, { encoding: 'utf8', env: process.env, timeout: 30000 })
 }
 

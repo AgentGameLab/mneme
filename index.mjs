@@ -116,6 +116,7 @@ function openWritableDb(path) {
   const Database = require('better-sqlite3')
   const db = new Database(path)
   try {
+    db.pragma('busy_timeout = 5000')
     db.pragma('journal_mode = WAL')
     db.pragma('foreign_keys = ON')
     return db

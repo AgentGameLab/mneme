@@ -1,22 +1,27 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
 import { closeMemory, getLocation, initMemory, setLocation, storeMemory } from './index.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'mneme-w08-start-'))
 const missing = join(root, 'delayed')
-const starter = 'scripts/start-mneme-http.mjs'
+const starter = fileURLToPath(new URL('./scripts/start-mneme-http.mjs', import.meta.url))
+const promptHook = fileURLToPath(new URL('./hooks/prompt-recall.mjs', import.meta.url))
+const repair = fileURLToPath(new URL('./scripts/repair-locations.mjs', import.meta.url))
+const indexPath = fileURLToPath(new URL('./index.mjs', import.meta.url))
 const db = join(root, 'main.db')
 const warn = join(root, 'logs', 'hook-warn.jsonl')
+const stateDir = join(root, 'state')
 Object.assign(process.env, {
   TOKENMEM_DB_PATH: db, TOKENMEM_CONV_DB_PATH: '', EMBEDDING_API_KEY: '',
-  MNEME_STATE_DIR: join(root, 'state'), MNEME_WARN_LOG_PATH: warn,
+  MNEME_STATE_DIR: stateDir, MNEME_WARN_LOG_PATH: warn,
   MNEME_HTTP_URL: '', MNEME_HOST_TOKEN: 'fixture-redaction',
 })
 
@@ -74,14 +79,24 @@ try {
   setLocation({ name: 'fixture', path: join(root, 'does-not-exist'), aliases: ['example'], notes: 'keep' })
   closeMemory()
   process.env.MNEME_HTTP_URL = `http://127.0.0.1:${port}/recall?secret=fixture-query-redaction`
+  const lockName = '.mneme-prompt-recall-http_fallback.lock'
+  const staleLock = join(stateDir, lockName)
+  mkdirSync(stateDir)
+  writeFileSync(staleLock, '', { flag: 'wx' })
+  const staleTime = new Date(Date.now() - 60_000)
+  utimesSync(staleLock, staleTime, staleTime)
+
+  const recall = (sessionId, dir = stateDir) => call([promptHook], {
+    input: JSON.stringify({ session_id: sessionId, prompt: 'omega calibration 的 token 和端口 配置在哪' }),
+    env: { ...process.env, MNEME_STATE_DIR: dir },
+  })
   const results = []
   for (const sessionId of ['fallback-first', 'fallback-second']) {
-    const fallback = call(['hooks/prompt-recall.mjs'], {
-      input: JSON.stringify({ session_id: sessionId, prompt: 'omega calibration 的 token 和端口 配置在哪' }),
-    })
+    const fallback = recall(sessionId)
     assert.equal(fallback.status, 0, fallback.stderr)
     console.log(`hook process ${sessionId}: ${fallback.ms.toFixed(2)} ms, exit=${fallback.status}, stdout=${fallback.stdout.length} chars`)
     assert.match(fallback.stdout, /OMEGA_URL/, fallback.stderr)
+    assert.equal(existsSync(staleLock), false, 'stale warning lock should be reclaimed and cleaned up')
     results.push(fallback.ms)
   }
   const warnings = readFileSync(warn, 'utf8')
@@ -94,7 +109,17 @@ try {
   assert.equal(records[0].sessionId, 'fallback-first')
   assert.doesNotMatch(warnings, /fixture-redaction|fixture-query-redaction|Authorization/)
 
-  const repair = 'scripts/repair-locations.mjs'
+  const liveStateDir = join(root, 'live-state')
+  const liveLock = join(liveStateDir, lockName)
+  mkdirSync(liveStateDir)
+  writeFileSync(liveLock, 'live owner', { flag: 'wx' })
+  const live = recall('fallback-live-lock', liveStateDir)
+  assert.equal(live.status, 0, live.stderr)
+  assert.match(live.stdout, /OMEGA_URL/, live.stderr)
+  assert.equal(readFileSync(liveLock, 'utf8'), 'live owner')
+  assert.equal(readFileSync(warn, 'utf8'), warnings)
+  console.log('fallback warning locks: stale lock reclaimed and cleaned up, fresh lock preserved')
+
   const map = join(root, 'repair.json')
   writeFileSync(map, JSON.stringify({ fixture: root }), 'utf8')
   const invoke = (...args) => {
@@ -115,7 +140,7 @@ try {
   assert.equal(location.path, root)
   assert.equal(location.notes, 'keep')
   console.log('repair-locations --audit/--dry-run/--apply: broken 1 -> 0, rejected missing destination, repeat unchanged')
-  const compact = call(['index.mjs', '--store-compact-summary', '--platform', 'codex'], {
+  const compact = call([indexPath, '--store-compact-summary', '--platform', 'codex'], {
     env: { ...process.env, TOKENMEM_COMPACT_SESSION: 'w08-codex',
       TOKENMEM_COMPACT_SUMMARY: 'A compact summary written by the Codex transport with enough content for ingestion.' },
   })
