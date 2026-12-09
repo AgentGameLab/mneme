@@ -598,10 +598,7 @@ function migrateMemorySchema(db) {
 }
 
 function configureMemory() {
-  const config = resolveSharedEmbeddingConfig({
-    ...process.env,
-    EMBEDDING_BASE_URL: process.env.EMBEDDING_BASE_URL ?? process.env.EMBEDDING_API_URL ?? process.env.EMBEDDING_API_BASE_URL,
-  })
+  const config = resolveSharedEmbeddingConfig(process.env)
   if (config.failedLoud && !_hybridDegradeWarned.has(config.code)) {
     _hybridDegradeWarned.add(config.code)
     log(`${config.code}: ${config.error}`)

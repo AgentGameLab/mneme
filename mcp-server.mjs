@@ -818,10 +818,12 @@ if (useHttp) {
         }
         if (typeof p.query !== 'string') return sendJson(res, 400, { error: 'query (string) is required' })
         const teamOnly = route === '/kos/recall'
-        const { context } = teamOnly ? { context: { namespace: 'team' } } : requestPrivacy(req, requestUrl.searchParams, p)
+        const host = auth.host || DEFAULT_HOST
+        const { context } = teamOnly ? { context: { namespace: 'team' } } : requestPrivacy(req, requestUrl.searchParams, p, host)
         if (HOST_TOKENS.size && (!auth.authed || auth.host !== PRIMARY_HOST)) context.callerRole = 'member'
         const result = await runUnifiedPromptRecall({
           ...context, teamOnly, query: p.query, limit: p.limit, budget: p.budget, includeResearch: p.includeResearch,
+          requireExplicitChannel: requiresExplicitChannel(host),
           maxStaleMs: Number.isFinite(p.maxStaleMs) && p.maxStaleMs >= 0 ? p.maxStaleMs : undefined,
           deadlineMs: p.deadlineMs ?? p.deadline_ms, sessionId: p.sessionId ?? p.session_id,
           sources: p.sources, includeLocations: p.include_locations !== false,

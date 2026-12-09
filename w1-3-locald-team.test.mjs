@@ -28,7 +28,7 @@ function workspace(t) {
   return root
 }
 
-async function fixture(t, { missingModel = false, mismatch = false } = {}) {
+async function fixture(t, { missingModel = false, mismatch = false, embeddingBaseEnv = 'EMBEDDING_BASE_URL', primaryHost = 'owner' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'mneme-team-http-'))
   const main = join(root, 'main.db')
   const kos = join(root, 'kos-local.db')
@@ -59,15 +59,17 @@ async function fixture(t, { missingModel = false, mismatch = false } = {}) {
         upserts: [card('mismatch', 'lexicalmarker')] })
     } finally { store.close() }
   }
+  const env = { ...process.env }
+  for (const key of ['EMBEDDING_BASE_URL', 'EMBEDDING_API_URL', 'EMBEDDING_API_BASE_URL']) delete env[key]
   const child = spawn(process.execPath, [serverPath, '--transport=http', '--port=0'], {
     env: {
-      ...process.env, MNEME_LOAD_ENV_FILE: '0', MNEME_BUNDLE_SHA: '',
+      ...env, MNEME_LOAD_ENV_FILE: '0', MNEME_BUNDLE_SHA: '',
       TOKENMEM_DB_PATH: main, TOKENMEM_CONV_DB_PATH: join(root, 'conv.db'),
       MNEME_EMBED_CACHE_PATH: join(root, 'embed-cache.db'), MNEME_KOS_LOCAL_DB_PATH: kos,
       MNEME_CLAUDE_MEMORY_DIRS: claude, MNEME_CODEX_MEMORY_DIRS: codex,
-      MNEME_AUTH: 'enforce', MNEME_DEFAULT_HOST: 'owner', MNEME_PRIMARY_HOST: 'owner',
-      MNEME_HOST_TOKENS: 'owner=fixture-owner,member=fixture-member',
-      EMBEDDING_API_KEY: 'fixture-key', EMBEDDING_BASE_URL: baseUrl,
+      MNEME_AUTH: 'enforce', MNEME_DEFAULT_HOST: 'owner', MNEME_PRIMARY_HOST: primaryHost,
+      MNEME_HOST_TOKENS: `${primaryHost}=fixture-owner,member=fixture-member`,
+      EMBEDDING_API_KEY: 'fixture-key', [embeddingBaseEnv]: baseUrl,
       EMBEDDING_MODEL: missingModel ? '' : model, EMBEDDING_DIMENSION: String(dim),
     },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -117,11 +119,18 @@ async function fixture(t, { missingModel = false, mismatch = false } = {}) {
 }
 
 test('A — team and group requests never recall personal data', async t => {
-  const { request, seedPersonal } = await fixture(t)
+  const { request, seedPersonal } = await fixture(t, { primaryHost: 'daemon-fixture' })
   seedPersonal(`${canary} restricted database memo`, 'DB fixture')
   await request('/kos/upsert', card('team-fixture', 'public team text'))
-  const owner = (await request('/prompt-recall', { query: canary, namespace: 'personal' })).result
+  const owner = (await request('/prompt-recall', { query: canary, namespace: 'personal', channelContext: 'local_session' })).result
   assert.deepEqual(new Set(owner.hits.map(hit => hit.source)), new Set(['mneme', 'claude_md', 'codex_md']))
+  const daemonAll = (await request('/prompt-recall', { query: canary, namespace: 'all' })).result
+  assert.equal(daemonAll.personalBlocked, true)
+  assert.deepEqual(daemonAll.personalHits, [])
+  assert.doesNotMatch(JSON.stringify(daemonAll), new RegExp(canary))
+  const daemonPersonal = (await request('/prompt-recall', { query: canary, namespace: 'personal' }, { expected: 403 })).result
+  assert.equal(daemonPersonal.error, 'personal_memory_forbidden')
+  assert.equal(daemonPersonal.reason, 'daemon_host_requires_explicit_context')
   const cases = [
     ['/kos/recall', { namespace: 'personal' }, {}, 200],
     ['/prompt-recall', { namespace: 'team' }, {}, 200],
@@ -142,6 +151,7 @@ test('A — team and group requests never recall personal data', async t => {
     { headers: { Authorization: 'Bearer fixture-member' } })
   assert.deepEqual(member.result.personalHits, [])
   const unread = () => assert.fail('personal federation was accessed')
+  await runUnifiedPromptRecall({ query: canary, namespace: 'all', requireExplicitChannel: true, personalRecallFn: unread })
   for (const channelContext of ['group_chat', 'team_only', 'unknown_context']) {
     await runUnifiedPromptRecall({ query: canary, namespace: 'all', channelContext, personalRecallFn: unread })
   }
@@ -229,7 +239,10 @@ test('C — persistent tuple isolation, missing settings, and boot drift', async
   assert.equal(assertModelMetadataCompatibility({ configured: a,
     storedMeta: { embed_base_host: b.baseHost, embed_model: b.model, embed_dim: dim } }).code, 'EMBEDDING_MODEL_MISMATCH')
 
-  const missing = await fixture(t, { missingModel: true })
+  const missing = await fixture(t, { missingModel: true, embeddingBaseEnv: 'EMBEDDING_API_BASE_URL' })
+  const missingHealth = (await missing.request('/health')).result.embeddingConfig
+  assert.equal(missingHealth.configured, false)
+  assert.equal(missingHealth.failedLoud, true)
   await missing.request('/kos/upsert', card('missing', 'lexicalmarker'))
   const miss = await missing.request('/prompt-recall', { query: 'lexicalmarker', namespace: 'team' })
   assert.equal(miss.result.embeddingBlindNotice.reason, 'EMBEDDING_CONFIG_MISSING')
@@ -244,6 +257,20 @@ test('C — persistent tuple isolation, missing settings, and boot drift', async
   assert.equal(mismatch.result.teamHits[0].id, 'mismatch')
   assert.equal(drift.calls.length, 0)
   t.diagnostic(`C: 2 isolated 1024d cache entries, 0 upstream calls on missing config (${miss.ms.toFixed(3)} ms) and boot mismatch (${mismatch.ms.toFixed(3)} ms)`)
+})
+
+test('EMBEDDING_API_BASE_URL alone enables vector recall', async t => {
+  const { request, calls } = await fixture(t, { embeddingBaseEnv: 'EMBEDDING_API_BASE_URL' })
+  const health = (await request('/health')).result.embeddingConfig
+  assert.equal(health.configured, true)
+  assert.equal(health.failedLoud, false)
+  await request('/kos/upsert', card('semantic', 'orchard maintenance', { embedding: direction(1), embed_model: model }))
+  const query = 'lexicalmiss'
+  const { result } = await request('/prompt-recall', { query, namespace: 'team' })
+  assert.deepEqual(result.teamHits.map(hit => hit.id), ['semantic'])
+  assert.equal(result.embeddingBlindNotice, null)
+  assert.equal(result.embedCalls, 1)
+  assert.deepEqual(calls, [{ url: '/v1/embeddings', model, input: query, dimensions: dim, encoding_format: 'float' }])
 })
 
 test('D — one shared embedding, warm latency, MMR and budget', async t => {
