@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveDbPath } from '../index.mjs'
-import { loadMnemeEnv } from '../mneme-env.mjs'
+import { loadMnemeEnv, resolveMnemeEnvPath } from '../mneme-env.mjs'
 
 const server = fileURLToPath(new URL('../mcp-server.mjs', import.meta.url))
 let stopping = false
@@ -47,8 +48,13 @@ async function waitForDirectory(directory, timeout) {
 }
 
 async function supervise(port, dbPathOverride, timeout) {
+  const resolvedEnvPath = process.env.MNEME_LOAD_ENV_FILE === '0' ? undefined
+    : (!process.env.MNEME_ENV_FILE ? resolveMnemeEnvPath(process.env) : undefined)
+  const env = { ...process.env }
+  if (resolvedEnvPath && existsSync(resolvedEnvPath)) env.MNEME_ENV_FILE = resolvedEnvPath
+  if (dbPathOverride !== undefined) env.TOKENMEM_DB_PATH = dbPathOverride
   const active = spawn(process.execPath, [server, '--transport=http', `--port=${port}`], {
-    env: dbPathOverride === undefined ? process.env : { ...process.env, TOKENMEM_DB_PATH: dbPathOverride },
+    env,
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'], windowsHide: true,
   })
   child = active
@@ -116,7 +122,7 @@ try {
   const healthTimeout = number('health-timeout-ms', 1)
   const restarts = number('max-restarts', 0)
   const env = { ...process.env }
-  loadMnemeEnv(env)
+  if (process.env.MNEME_LOAD_ENV_FILE !== '0') loadMnemeEnv(env)
   const dbPathOverride = values['db-path'] === undefined ? undefined : resolve(values['db-path'])
   const dbPath = dbPathOverride ?? resolve(resolveDbPath(env))
   await waitForDirectory(dirname(dbPath), waitTimeout)

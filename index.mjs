@@ -1752,6 +1752,11 @@ export function migrateVectorsToBlob({ db: dbArg = null, limit = Infinity, budge
 export async function embedMissingVectors(limit = 200) {
   if (!_embeddingConfig) return { scanned: 0, embedded: 0, failed: 0, skipped: 'no_embedding_config' }
   const db = getMemoryWriteDb()
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_mem_missing_vec
+      ON memories(importance DESC, created_at DESC)
+      WHERE deleted_at IS NULL AND (content_vector IS NULL OR content_vector = '')
+  `)
   const rows = db.prepare(`
     SELECT rowid, content FROM memories
     WHERE deleted_at IS NULL AND (content_vector IS NULL OR content_vector = '')
