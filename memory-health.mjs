@@ -270,11 +270,9 @@ export function detectBlindspot(db, opts = {}) {
   const minFreq = opts.repeatQueryMin ?? DEFAULTS.repeatQueryMin
   const maxAvgHits = opts.repeatQueryMaxAvgHits ?? DEFAULTS.repeatQueryMaxAvgHits
   const since = Date.now() - days * 86400_000
-  // Not every mneme deployment writes to recall_log — it's optional
-  // instrumentation. Skip cleanly if the table is missing.
-  let hasRecallLog = true
-  try { db.prepare(`SELECT 1 FROM recall_log LIMIT 1`).get() } catch { hasRecallLog = false }
-  if (!hasRecallLog) return { available: false, reason: 'recall_log table not present (this build does not instrument recall)' }
+  const source = recallTelemetrySource(db)
+  if (source === 'recall_traces') return detectTraceBlindspot(db, opts, days, since)
+  if (!source) return { available: false, reason: 'recall telemetry is unavailable' }
 
   const total = db.prepare(`SELECT COUNT(*) c FROM recall_log WHERE ts > ?`).get(since).c
   if (total === 0) {
@@ -334,6 +332,63 @@ export function detectBlindspot(db, opts = {}) {
   }
 }
 
+function hasTable(db, table) {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)
+}
+
+function recallTelemetrySource(db) {
+  const traces = hasTable(db, 'recall_traces')
+  if (traces && db.prepare('SELECT 1 FROM recall_traces LIMIT 1').get()) return 'recall_traces'
+  const legacy = hasTable(db, 'recall_log')
+  if (legacy && db.prepare('SELECT 1 FROM recall_log LIMIT 1').get()) return 'recall_log'
+  if (traces) return 'recall_traces'
+  return legacy ? 'recall_log' : null
+}
+
+function detectTraceBlindspot(db, opts, days, since) {
+  const recent = db.prepare(`
+    SELECT mode, kept_ids, duration_ms FROM recall_traces
+    WHERE started_at > ? ORDER BY duration_ms
+  `).all(since)
+  const modes = { fts: 0, hybrid: 0, hybrid_pct: 0 }
+  let zeroKept = 0
+  for (const row of recent) {
+    if (row.mode === 'fts' || row.mode === 'hybrid') modes[row.mode]++
+    if (row.kept_ids === '[]') zeroKept++
+  }
+  const total = recent.length
+  if (total) modes.hybrid_pct = +(100 * modes.hybrid / total).toFixed(1)
+  const percentile = p => recent[Math.ceil(total * p) - 1]?.duration_ms ?? null
+  const report = {
+    available: true, telemetry_source: 'recall_traces', window_days: days, total_calls: total,
+    by_source: db.prepare(`
+      SELECT source, COUNT(*) c FROM recall_traces WHERE started_at > ?
+      GROUP BY source ORDER BY c DESC, source
+    `).all(since),
+    by_mode: modes, zero_kept: zeroKept,
+    duration_ms: { p50: percentile(0.5), p95: percentile(0.95), max: percentile(1) },
+    stalled_sources: detectStalledSources(db, opts),
+    instrumentation_stalled: false,
+  }
+  if (!total) {
+    const history = db.prepare('SELECT COUNT(*) c, MAX(started_at) last_ts FROM recall_traces').get()
+    if (history.c) Object.assign(report, {
+      instrumentation_stalled: true, total_rows: history.c,
+      last_write_at: new Date(history.last_ts).toISOString(),
+      silent_days: Math.floor((Date.now() - history.last_ts) / 86400_000),
+    })
+  }
+  return report
+}
+
+export function detectBrokenLocations(db) {
+  if (!hasTable(db, 'locations')) return { available: false }
+  const rows = db.prepare('SELECT name, path, kind FROM locations ORDER BY name').all()
+  const local = rows.filter(row => row.kind !== 'url' && !/^https?:\/\//i.test(row.path))
+  const broken = local.filter(row => !existsSync(row.path))
+  return { total: rows.length, checked: local.length, broken_count: broken.length, broken }
+}
+
 // One caller going quiet is invisible to a whole-table check.
 //
 // The stall branch above asks "has ANYTHING written recently", which is only
@@ -349,14 +404,17 @@ export function detectBlindspot(db, opts = {}) {
 // dead one from here — the old label stops, a new one starts. That is worth a
 // human glance either way, so this reports and does not judge.
 export function detectStalledSources(db, opts = {}) {
+  const source = recallTelemetrySource(db)
+  if (!source) return []
+  const timestamp = source === 'recall_log' ? 'ts' : 'started_at'
   const minHistory = opts.sourceStallMinHistory ?? DEFAULTS.sourceStallMinHistory
   const stallDays = opts.sourceStallDays ?? DEFAULTS.sourceStallDays
   const cutoff = Date.now() - stallDays * 86400_000
   let rows
   try {
     rows = db.prepare(`
-      SELECT source, COUNT(*) total, MAX(ts) last_ts, MIN(ts) first_ts
-      FROM recall_log
+      SELECT source, COUNT(*) total, MAX(${timestamp}) last_ts, MIN(${timestamp}) first_ts
+      FROM ${source}
       GROUP BY source
       HAVING total >= ? AND last_ts < ?
       ORDER BY total DESC
@@ -625,6 +683,7 @@ export function runMemoryHealth(opts = {}) {
       dead_concrete: detectDeadConcrete(db, opts),
       integrity: detectIntegrity(db, opts),
       blindspot: detectBlindspot(db, opts),
+      broken_locations: detectBrokenLocations(db),
       near_dup: detectNearDup(db, opts),
       shrink: detectShrinkVictims(db, opts),
       elapsed_ms: 0,
@@ -722,7 +781,14 @@ export function renderTextReport(report, opts = {}) {
   L.push(`- dead concrete_trace: ${report.dead_concrete.length}`)
   L.push(`- inflation: meta ${inf.meta_pct}% / imp>=7 ${inf.imp_ge7_pct}% / imp>=9 ${inf.imp_ge9_pct}%  ·  concrete imp>5 violations ${inf.concrete_importance_violations}  ·  meta zero-access downgrade candidates ${inf.meta_zero_access_downgrade_candidates}`)
   L.push(`- supersede chain: ${ig.orphan_targets} orphan / ${ig.leaked_active} leaked-active (both should be 0)  ·  dead_knowledge(${ig.dead_knowledge_days}d): ${ig.dead_knowledge_count}`)
-  if (bs.available) {
+  if (bs.telemetry_source === 'recall_traces') {
+    L.push(`- recall_traces(${bs.window_days}d): ${bs.total_calls} calls  ·  FTS ${bs.by_mode.fts} / hybrid ${bs.by_mode.hybrid} (${bs.by_mode.hybrid_pct}%)  ·  zero kept ${bs.zero_kept}`)
+    L.push(`- recall_traces duration (ms): p50 ${bs.duration_ms.p50 ?? '—'} / p95 ${bs.duration_ms.p95 ?? '—'} / max ${bs.duration_ms.max ?? '—'}`)
+    if (bs.instrumentation_stalled) L.push(`- 🚨 recall_traces STALLED: ${bs.total_rows} rows, silent ${bs.silent_days}d (last ${bs.last_write_at})`)
+    for (const source of bs.stalled_sources) {
+      L.push(`- 🚨 recall_traces source STALLED: ${source.source} (${source.total} rows, silent ${source.silent_days}d)`)
+    }
+  } else if (bs.available) {
     L.push(`- recall_log(${bs.window_days}d): ${bs.total_calls} calls  ·  strict-zero ${bs.strict_zero} / RRF-zero ${bs.final_zero}  ·  repeat queries (non-noise) ${bs.repeat_queries.length}`)
     if (bs.stalled_sources?.length) {
       L.push(`- 🚨 recall_log source STALLED: ${bs.stalled_sources.map(s => `${s.source} (${s.total} rows, silent ${s.silent_days}d)`).join(' / ')} — a caller stopped writing while the table stayed busy`)
@@ -731,6 +797,11 @@ export function renderTextReport(report, opts = {}) {
     L.push(`- 🚨 recall_log STALLED: ${bs.total_rows} rows, silent ${bs.silent_days}d (last ${bs.last_write_at?.slice(0, 16)}Z) — the writer is gone, not the data`)
   } else {
     L.push(`- recall_log: not available (${bs.reason || 'unknown'})`)
+  }
+  const locations = report.broken_locations
+  if (locations && locations.available !== false) {
+    L.push(`- locations: ${locations.broken_count} broken / ${locations.checked} checked (${locations.total} total)`)
+    for (const row of locations.broken) L.push(`  ${row.name} [${row.kind}] ${row.path}`)
   }
   if (report.warnings.length) L.push(`- WARN: ${report.warnings.join(' | ')}`)
 
@@ -794,7 +865,7 @@ export function renderTextReport(report, opts = {}) {
   for (const r of report.dead_concrete.slice(0, 15)) L.push(`  #${r.rowid} imp=${r.importance} acc=${r.access_count} decay=${r.decay_score} | ${r.summary}`)
   if (report.dead_concrete.length > 15) L.push(`  ... and ${report.dead_concrete.length - 15} more (use --format json for the full list)`)
 
-  if (bs.available) {
+  if (bs.available && bs.telemetry_source !== 'recall_traces') {
     L.push(`\n## (d) recall_log blindspots (${bs.window_days}d)`)
     L.push(`  source: ${bs.by_source.map(s => `${s.source}=${s.c}`).join(' / ')}`)
     L.push(`  strict zero-hit: ${bs.strict_zero}  ·  RRF zero: ${bs.final_zero}`)

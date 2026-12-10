@@ -30,7 +30,7 @@
 //                          vector evidence (default: 0.95; ignored without embeddings)
 //   MNEME_LIMIT            max recall candidates (default: 5)
 //   MNEME_STATE_DIR        session-dedup file dir (default: ~/.claude/hooks)
-//   MNEME_TIMEOUT_MS       spawn timeout (default: 2800)
+//   MNEME_TIMEOUT_MS       spawn timeout (default: 2800; HTTP fallback capped at 750)
 //
 // Design notes:
 //   - fast path only. Semantic recall would require an embedding key at
@@ -41,11 +41,15 @@
 //   - Session-scoped dedup: same rowid never re-injected within a session.
 
 import { spawnSync } from 'node:child_process'
+import { cliDeadlineMs, recallOverHttp } from './recall-http.mjs'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shouldTriggerPromptRecall, userPromptText, selectPromptRecallHits } from './prompt-recall-trigger.mjs'
+import { resolveEnvPrivacy } from '../lib/personal-federation.mjs'
 
+const { headers: privacyHeaders, policy } = resolveEnvPrivacy(process.env)
+if (!policy.allowed) process.exit(0)
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.USERPROFILE || process.env.HOME || __dirname
 
@@ -149,24 +153,8 @@ function passThroughDbEnv() {
   return env
 }
 
-// Ask the warm server first. Any failure at all — server down, timeout, bad
-// JSON, non-200 — returns null so the caller spawns the CLI instead.
-async function recallOverHttp(body) {
-  if (!CFG.httpUrl) return null   // DB pinned without a URL — spawn instead
-  try {
-    const ctl = new AbortController()
-    const t = setTimeout(() => ctl.abort(), CFG.httpTimeoutMs)
-    const headers = { 'Content-Type': 'application/json' }
-    if (process.env.MNEME_HOST_TOKEN) headers.Authorization = `Bearer ${process.env.MNEME_HOST_TOKEN}`
-    const r = await fetch(CFG.httpUrl, { method: 'POST', headers, body: JSON.stringify(body), signal: ctl.signal })
-    clearTimeout(t)
-    if (!r.ok) return null
-    const j = await r.json()
-    return Array.isArray(j?.hits) ? j : null
-  } catch { return null }
-}
 async function runRecall(query, sessionId) {
-  const viaHttp = await recallOverHttp({
+  const viaHttp = await recallOverHttp(CFG, HOME, {
     query: query,
     limit: CFG.limit,
     min_importance: CFG.minImportance,
@@ -186,7 +174,7 @@ async function runRecall(query, sessionId) {
     // the server takes its own 150 ms for fusion (see recallMemoriesHybrid),
     // so the embedding gets httpTimeoutMs − 250 — 1250 ms at the default.
     deadline_ms: Math.max(300, CFG.httpTimeoutMs - 100),
-  })
+  }, { headers: privacyHeaders })
   if (viaHttp) return viaHttp
 
   const args = [
@@ -197,12 +185,13 @@ async function runRecall(query, sessionId) {
     '--level', CFG.level,
     '--limit', String(CFG.limit),
     '--source', 'mneme-prompt-recall',
+    '--deadline-ms', String(cliDeadlineMs),
     '--prefer-vec',
     '--session-id', sessionId,
   ]
   const r = spawnSync(process.execPath, args, {
     encoding: 'utf-8',
-    timeout: CFG.timeoutMs,
+    timeout: CFG.httpUrl ? Math.min(CFG.timeoutMs, 750) : CFG.timeoutMs,
     env: passThroughDbEnv(),
   })
   if (r.status !== 0 || r.error) return null
@@ -241,17 +230,24 @@ process.stdin.on('end', async () => {
   if (!recalled || !Array.isArray(recalled.hits)) process.exit(0)
 
   const hits = selectPromptRecallHits(query, recalled.hits, CFG.maxVecDistance)
-  if (hits.length === 0) process.exit(0)
-
   const injected = loadInjected(sessionId)
-  const fresh = hits.filter(h => !injected.has(h.id))
-  if (fresh.length === 0) process.exit(0)
-
-  const top = fresh.slice(0, 3)
-  const additionalContext =
+  const top = hits.filter(h => !injected.has(h.id)).slice(0, 3)
+  const sections = []
+  if (top.length) sections.push(
     `🧠 [mneme recall] Your prompt overlaps with ${top.length} stored memories (importance ≥ ${CFG.minImportance}). ` +
     `Skim them before grepping or guessing — if something is stale, tell the user which id to supersede.\n\n` +
-    top.map(formatHit).join('\n\n')
+    top.map(formatHit).join('\n\n'))
+
+  const locations = []
+  for (const row of Array.isArray(recalled.locations) ? recalled.locations : []) {
+    if (typeof row?.name !== 'string' || typeof row.path !== 'string') continue
+    const key = `loc:${row.name}`
+    if (injected.has(key)) continue
+    injected.add(key)
+    locations.push(`- ${row.name}: ${row.path}`)
+  }
+  if (locations.length) sections.push(`📍 [mneme locations]\n${locations.join('\n')}`)
+  if (!sections.length) process.exit(0)
 
   for (const h of top) injected.add(h.id)
   saveInjected(sessionId, injected)
@@ -259,7 +255,7 @@ process.stdin.on('end', async () => {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext,
+      additionalContext: sections.join('\n\n'),
     },
   }))
   process.exit(0)

@@ -19,13 +19,15 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { z } from 'zod'
 import http from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
   initMemory,
+  expireMemories,
   recallMemories,
   getMemoriesByIds,
   storeMemory,
@@ -38,11 +40,13 @@ import {
   getRecallTrace,
   validateMemoryReferences,
   getMemoryStats,
+  getEmbeddingConfig,
   embedMissingVectors,
   indexSessionTranscripts,
   closeMemory,
   setLocation,
   getLocation,
+  getCachedLocations,
   listLocations,
   deleteLocation,
 } from './index.mjs'
@@ -50,6 +54,12 @@ import { migrateVectorsToBlob } from './index.mjs'   // Migration 013 background
 import { parseHostTokens, resolveAuthMode, resolveHost } from './auth.mjs'
 import { repairTagLeak } from './tag-leak-repair.mjs'
 import { recallClaudeMarkdownMemory } from './lib/claude-markdown-memory.mjs'
+import { loadMnemeEnv } from './mneme-env.mjs'
+import { blockedPersonalResult, enforcePrivacyPolicy, federatedPersonalRecall, mergePrivacyContexts, resolveEnvPrivacy } from './lib/personal-federation.mjs'
+import { matchLocationsInPrompt } from './hooks/prompt-recall-trigger.mjs'
+import { assertModelMetadataCompatibility, openEmbedCache, resolveSharedEmbeddingConfig } from './lib/embed-cache.mjs'
+import { openKosLocalStore } from './lib/kos-local-store.mjs'
+import { runUnifiedPromptRecall } from './lib/prompt-recall-engine.mjs'
 
 // ── Load .env.local BEFORE initMemory() ────────────────────────────────
 // The MCP server is often spawned by a supervisor (watchdog / launcher) that
@@ -57,26 +67,11 @@ import { recallClaudeMarkdownMemory } from './lib/claude-markdown-memory.mjs'
 // EMBEDDING_API_* and any other config-file secrets reach initMemory() —
 // without this, embeddings silently fall back to FTS5-only.
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const envPath = resolve(__dirname, '..', '.env.local')
-if (existsSync(envPath)) {
-  readFileSync(envPath, 'utf-8').split('\n').forEach(line => {
-    const m = line.match(/^([A-Z_][A-Z0-9_]*)=(.*?)\r?$/)
-    // Existing env wins — launcher-set values still override the file.
-    if (m && process.env[m[1]] === undefined) {
-      process.env[m[1]] = m[2].trim()
-    } else if (m && m[2].trim() === '') {
-      // ...except an explicitly empty value, which CLEARS the variable. Without
-      // this, `MNEME_QUARANTINE_HOSTS=` cannot turn quarantine back off once
-      // something upstream has set it — the file says off, the env says on, and
-      // writes keep landing in a table recall never reads. "Existing env wins"
-      // is right for supplying a value and wrong for withdrawing one.
-      delete process.env[m[1]]
-    }
-  })
-}
+if (process.env.MNEME_LOAD_ENV_FILE !== '0') loadMnemeEnv()
 
 // Initialize memory system once at startup
 initMemory()
+setInterval(expireMemories, 10 * 60 * 1000).unref()
 
 // Startup self-heal sweep: backfill missing content_vector on active memories.
 // Fire-and-forget, doesn't block server startup; no-op when embedding is
@@ -100,7 +95,10 @@ embedMissingVectors(500).then(r => {
       const r = migrateVectorsToBlob({ limit: 200, skipIfComplete: true })
       converted += r.converted; skipped += r.skipped
       if (r.drained) {
-        if (converted || skipped) console.error(`[mneme] Migration 013: ${converted} vector(s) -> Float32 BLOB, ${skipped} unparseable cleared — complete`)
+        initMemory()
+        if (converted || skipped) {
+          console.error(`[mneme] Migration 013: ${converted} vector(s) -> Float32 BLOB, ${skipped} unparseable cleared — complete`)
+        }
         return
       }
       setTimeout(tick, 25).unref()          // yield to in-flight requests between batches
@@ -115,6 +113,27 @@ const SERVER_NAME = 'mneme'
 const { version: SERVER_VERSION } = JSON.parse(
   readFileSync(resolve(__dirname, 'package.json'), 'utf8')
 )
+
+function readBuildVersions() {
+  const read = path => {
+    try { return readFileSync(path, 'utf8').trim() } catch { return '' }
+  }
+  const dotGit = resolve(__dirname, '.git')
+  const worktree = /^gitdir:\s*(.+)$/.exec(read(dotGit))?.[1]
+  const gitDir = worktree ? resolve(__dirname, worktree) : dotGit
+  const commonDir = resolve(gitDir, read(resolve(gitDir, 'commondir')) || '.')
+  const head = read(resolve(gitDir, 'HEAD'))
+  const ref = /^ref: (refs\/[\w./-]+)$/.exec(head)?.[1]
+  const sha = ref
+    ? read(resolve(gitDir, ref)) || read(resolve(commonDir, ref)) ||
+      read(resolve(commonDir, 'packed-refs')).split('\n').find(line => line.trim().endsWith(` ${ref}`))?.split(' ')[0]
+    : head
+  const bundle = () => createHash('sha256')
+    .update(readFileSync(resolve(__dirname, 'mcp-server.mjs')))
+    .update(readFileSync(resolve(__dirname, 'index.mjs'))).digest('hex')
+  const bundleSha = process.env.MNEME_BUNDLE_SHA?.trim() || (/^[a-f0-9]{40,64}$/i.test(sha) ? sha : bundle())
+  return { bundleSha, gitSha: /^[a-f0-9]{40,64}$/i.test(sha) ? sha : bundleSha }
+}
 
 // ── Channel auth (migration 011) — token -> host map, resolved once at startup ──
 // Multiple agent runtimes (cc / codex / ...) share this endpoint; each carries
@@ -140,15 +159,72 @@ if (QUARANTINE_HOSTS.size > 0) {
   console.error(`[mneme] quarantine: hosts=[${[...QUARANTINE_HOSTS].join(', ')}], reviewer=${PRIMARY_HOST}`)
 }
 
-// ── Factory: each call returns a fresh McpServer with all 4 tools registered ──
+const privacyFields = [
+  ['namespace', ['namespace'], 'x-memory-namespace'],
+  ['channelContext', ['channel_context', 'channelContext'], 'x-channel-context'],
+  ['callerRole', ['caller_role', 'callerRole'], 'x-caller-role'],
+]
+const daemonHosts = new Set((process.env.MNEME_DAEMON_HOSTS || '').split(',').map(host => host.trim()).filter(Boolean))
+if (daemonHosts.size > 0) console.error(`[mneme] daemon hosts: [${[...daemonHosts].join(', ')}]`)
+const requiresExplicitChannel = hostId => daemonHosts.has(hostId) || /^(?:daemon|feishu|scheduler|cron|bot|group)(?:[-_]|$)/i.test(hostId)
+const mcpRequestContext = new AsyncLocalStorage()
+
+function requestPrivacy(req, params, body = {}, hostId) {
+  const context = {}
+  let untrusted = false
+  for (const [key, aliases, header] of privacyFields) {
+    const values = [...(req.headersDistinct[header] || [])]
+    for (const alias of aliases) {
+      values.push(...params.getAll(alias))
+      if (Object.hasOwn(body, alias)) values.push(body[alias])
+    }
+    for (const value of values) {
+      const policy = enforcePrivacyPolicy({ [key]: value })
+      if (policy.reason === 'untrusted_context') {
+        untrusted = true
+        continue
+      }
+      // Restrictive metadata wins across aliases, headers and body fields.
+      if (!(key in context) || !policy.allowed) context[key] = value
+    }
+  }
+  if (untrusted) context.channelContext = 'untrusted_context'
+  return { context, policy: enforcePrivacyPolicy(context, { requireExplicitChannel: requiresExplicitChannel(hostId) }) }
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+
+// ── Factory: each call returns a fresh McpServer ──
 // Why factory: HTTP stateful multi-client mode requires per-session McpServer
 // (SDK design: transport ↔ server is 1:1, sharing tool registry across transports
 // is unsafe). Stdio mode also calls createServer() once for symmetry.
-function createServer(hostId = DEFAULT_HOST) {
+function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
   const s = new McpServer({
     name: SERVER_NAME,
     version: SERVER_VERSION,
   })
+
+  function checkPersonalToolPolicy(toolContext = {}) {
+    const daemonHost = requiresExplicitChannel(hostId)
+    const envPrivacy = transportMode === 'stdio' ? resolveEnvPrivacy(process.env) : null
+    if (envPrivacy?.policy.reason === 'untrusted_context') return envPrivacy.policy
+
+    const context = envPrivacy?.context || mcpRequestContext.getStore()?.context || {}
+    const requireExplicitChannel = daemonHost || Boolean(envPrivacy?.daemonSession)
+    // A tool argument cannot supply the explicit channel required from the caller's environment or transport.
+    if (requireExplicitChannel && context.channelContext === undefined) {
+      return enforcePrivacyPolicy(context, { requireExplicitChannel })
+    }
+    return mergePrivacyContexts(context, toolContext, { requireExplicitChannel }).policy
+  }
+
+  function blockedToolResponse(policy) {
+    const blocked = blockedPersonalResult(policy)
+    return { structuredContent: blocked, content: [{ type: 'text', text: JSON.stringify(blocked) }] }
+  }
 
   // ── Tool: recall_memory ─────────────────────────────────────
   s.tool(
@@ -160,6 +236,8 @@ function createServer(hostId = DEFAULT_HOST) {
       category: z.enum(['general', 'people', 'project', 'decision', 'feedback', 'bug', 'relationship', 'skill', 'preference']).optional().describe('Filter by category (optional)'),
     },
     async ({ query, limit = 8, category }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const ctx = await buildMemoryContext({
         query,
         memoryLimit: limit,
@@ -178,6 +256,26 @@ function createServer(hostId = DEFAULT_HOST) {
     }
   )
 
+  s.tool(
+    'recall_personal_federated',
+    'Search personal mneme and native Markdown memories read-only. Returns provenance, registered locations and contradiction flags.',
+    {
+      query: z.string().min(1).max(500),
+      limit: z.number().int().min(1).max(20).optional().default(8),
+      namespace: z.enum(['personal', 'team', 'all']).optional(),
+      channel_context: z.enum(['local_session', 'dm_owner', 'group_chat', 'team_only']).optional(),
+      caller_role: z.string().optional(),
+      sources: z.array(z.enum(['mneme', 'claude_md', 'codex_md'])).optional(),
+    },
+    async ({ channel_context, caller_role, ...opts }) => {
+      const context = { namespace: opts.namespace, channelContext: channel_context, callerRole: caller_role }
+      const policy = checkPersonalToolPolicy(context)
+      if (!policy.allowed) return blockedToolResponse(policy)
+      const result = await federatedPersonalRecall({ ...opts, ...context })
+      return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] }
+    },
+  )
+
   // ── Tool: recall_claude_memory ──────────────────────────────
   // This is intentionally separate from recall_memory: Claude Markdown is
   // live project-working state, while mneme stores portable cross-project
@@ -191,6 +289,8 @@ function createServer(hostId = DEFAULT_HOST) {
       project: z.string().max(200).optional().describe('Exact Claude project-directory name filter, for example E--project'),
     },
     async ({ query, limit = 8, project }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const result = recallClaudeMarkdownMemory({ query, limit, project })
       return {
         content: [{
@@ -212,6 +312,8 @@ function createServer(hostId = DEFAULT_HOST) {
       trace_id: z.string().min(1).describe('Trace id emitted in the memory-citation-contract block'),
     },
     async ({ trace_id }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const trace = getRecallTrace(trace_id)
       return {
         content: [{
@@ -229,12 +331,11 @@ function createServer(hostId = DEFAULT_HOST) {
       trace_id: z.string().min(1).describe('Trace id emitted in the memory-citation-contract block'),
       text: z.string().max(100_000).describe('Generated text whose [id:N] citations should be validated'),
     },
-    async ({ trace_id, text }) => ({
-      content: [{
-        type: 'text',
-        text: JSON.stringify(validateMemoryReferences(text, trace_id), null, 2),
-      }],
-    })
+    async ({ trace_id, text }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
+      return { content: [{ type: 'text', text: JSON.stringify(validateMemoryReferences(text, trace_id), null, 2) }] }
+    }
   )
 
   // ── Tool: store_memory ──────────────────────────────────────
@@ -255,6 +356,8 @@ function createServer(hostId = DEFAULT_HOST) {
       is_pinned: z.boolean().optional().describe('Mark as pinned: recall floor / high-signal reference. Hard-capped at 30 memories globally. Same quota-drop semantics as is_anchor. Use for the handful of memories you always want surfaced — importance 1-10 alone is a weak prior and inflates.'),
     },
     async ({ content, summary, importance = 6, memory_type = 'long_term', memory_level = 'semi_abstract', category = 'general', tags = [], supersedes, event_time, is_anchor, is_pinned }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const out = {}
 
       // Close-tag leak: sibling fields parsed into content/summary as raw XML
@@ -375,6 +478,8 @@ function createServer(hostId = DEFAULT_HOST) {
       include_deleted: z.boolean().optional().default(false).describe('Include soft-deleted memories. Default false. Use true for audit / prior_versions chain inspection.'),
     },
     async ({ ids, include_deleted = false }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const rows = getMemoriesByIds(ids, { includeDeleted: include_deleted })
       if (rows.length === 0) {
         return { content: [{ type: 'text', text: '(no memories found for the given ids)' }] }
@@ -399,6 +504,8 @@ function createServer(hostId = DEFAULT_HOST) {
       limit: z.number().optional().default(5).describe('Max entries (full content is shown for review quality — keep small), default 5'),
     },
     async ({ status = 'pending', limit = 5 }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const isPrimary = hostId === PRIMARY_HOST
       const rows = listQuarantine({ status, host: isPrimary ? undefined : hostId, limit })
       if (rows.length === 0) {
@@ -437,6 +544,8 @@ function createServer(hostId = DEFAULT_HOST) {
         note: z.string().optional().describe('Review note. REQUIRED for reject (the reason feeds rejection-rate stats); optional for approve'),
       },
       async ({ qid, action, note }) => {
+        const policy = checkPersonalToolPolicy()
+        if (!policy.allowed) return blockedToolResponse(policy)
         if (action === 'reject' && !note?.trim()) {
           return { content: [{ type: 'text', text: '❌ reject requires a note — 驳回原因进信任统计，不能空着' }] }
         }
@@ -488,6 +597,8 @@ function createServer(hostId = DEFAULT_HOST) {
       name_or_alias: z.string().describe('Either the location primary name or one of its aliases'),
     },
     async ({ name_or_alias }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const row = getLocation(name_or_alias)
       if (!row) {
         return { content: [{ type: 'text', text: `(no location registered for "${name_or_alias}")` }] }
@@ -511,6 +622,8 @@ function createServer(hostId = DEFAULT_HOST) {
       force: z.boolean().optional().describe('Overwrite an existing entry even if its path changed'),
     },
     async ({ name, path, kind = 'dir', aliases, notes, force }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       try {
         const res = setLocation({ name, path, kind, aliases, notes, force })
         const al = res.aliases.length ? ` · aliases: ${res.aliases.join(', ')}` : ''
@@ -530,6 +643,8 @@ function createServer(hostId = DEFAULT_HOST) {
       kind: z.enum(['dir', 'file', 'glob_root', 'executable', 'url', 'other']).optional().describe('Filter by kind'),
     },
     async ({ kind }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const rows = listLocations({ kind })
       if (rows.length === 0) {
         return { content: [{ type: 'text', text: '(no path aliases registered yet)' }] }
@@ -551,6 +666,8 @@ function createServer(hostId = DEFAULT_HOST) {
       name: z.string().describe('Primary name to remove (aliases follow the row and are removed with it)'),
     },
     async ({ name }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const removed = deleteLocation(name)
       return { content: [{ type: 'text', text: removed ? `removed ${name}` : `no location named "${name}"` }] }
     }
@@ -570,9 +687,13 @@ const PORT = portArg ? parseInt(portArg.split('=')[1], 10) : 18792
 const HOST = '127.0.0.1' // Hard-bind localhost only (per MCP spec, prevents DNS rebinding)
 
 let httpServer = null
+let embedCache = null
+let kosStore = null
 
 const gracefulExit = (reason) => {
   try { if (httpServer) httpServer.close() } catch {}
+  try { embedCache?.close() } catch {}
+  try { kosStore?.close() } catch {}
   try { closeMemory() } catch {}
   process.exit(0)
 }
@@ -583,6 +704,28 @@ const SESSION_IDLE_MS = 10 * 60 * 1000   // 10 min 没请求视为 client 已退
 const SESSION_CLEANUP_INTERVAL_MS = 60 * 1000  // 每分钟扫一次
 
 if (useHttp) {
+  const versions = readBuildVersions()
+  const embeddingConfig = resolveSharedEmbeddingConfig()
+  const publicEmbeddingConfig = embeddingConfig.configured ? getEmbeddingConfig() : {
+    configured: false, baseHost: null, model: null, dim: null,
+  }
+  embedCache = openEmbedCache()
+  kosStore = openKosLocalStore()
+  let embeddingCompatibility
+  let kosReplica
+  let lastEmbeddingIssue
+  function refreshKosHealth() {
+    kosReplica = kosStore.stats()
+    embeddingCompatibility = assertModelMetadataCompatibility({ configured: embeddingConfig, ...kosStore.metadata() })
+    const issue = embeddingCompatibility.ok ? null : embeddingCompatibility.code
+    if (issue && issue !== lastEmbeddingIssue) {
+      console.error(`[mneme] ${issue}: ${embeddingCompatibility.reasons.join('; ')}`)
+    }
+    lastEmbeddingIssue = issue
+  }
+  refreshKosHealth()
+
+  const localRoutes = new Set(['/prompt-recall', '/kos/recall', '/kos/sync-delta', '/kos/upsert', '/kos/recall-keys'])
   // ── HTTP transport (stateful, per-session transport map) ───────
   // Multi-client: each cc client gets its own transport instance keyed by sessionId
   //   - First init request: sessionIdGenerator assigns a uuid, transport added to map
@@ -590,6 +733,21 @@ if (useHttp) {
   //   - SDK note: stateless mode requires fresh transport per request (high overhead),
   //     so we go stateful here.
   const sessions = new Map() // sessionId → { transport, server, lastUsed }
+  let idleCount = 0
+  function touchSession(entry) {
+    clearTimeout(entry.idleTimer)
+    if (entry.idle) idleCount--
+    entry.idle = false
+    entry.lastUsed = Date.now()
+    entry.idleTimer = setTimeout(() => { entry.idle = true; idleCount++ }, SESSION_IDLE_MS + 1).unref()
+  }
+  function dropSession(id) {
+    const entry = sessions.get(id)
+    if (!entry) return
+    clearTimeout(entry.idleTimer)
+    if (entry.idle) idleCount--
+    sessions.delete(id)
+  }
 
   httpServer = http.createServer(async (req, res) => {
     // Origin check: only localhost allowed (MCP spec hard requirement)
@@ -601,11 +759,6 @@ if (useHttp) {
     }
     // Health check endpoint (independent of MCP protocol)
     if (req.url === '/health' && req.method === 'GET') {
-      const now = Date.now()
-      let idleCount = 0
-      for (const entry of sessions.values()) {
-        if (now - entry.lastUsed > SESSION_IDLE_MS) idleCount++
-      }
       // Liveness only. This used to call getMemoryStats() to expose
       // embeddingConfigured + vectorCoverage — three full scans, one of which
       // reads every embedding blob, so the cost grew with the file. At 581 MB
@@ -618,9 +771,101 @@ if (useHttp) {
         active_sessions: sessions.size,
         idle_pending_cleanup: idleCount,
         idle_timeout_ms: SESSION_IDLE_MS,
-        statsEndpoint: '/stats',
+        statsEndpoint: '/stats', pid: process.pid,
+        ...versions,
+        embeddingConfig: {
+          ...publicEmbeddingConfig, failedLoud: !!embeddingConfig.failedLoud,
+          mismatch: embeddingCompatibility.code === 'EMBEDDING_MODEL_MISMATCH',
+        },
+        kosReplica,
       }))
       return
+    }
+
+    const requestUrl = new URL(`http://127.0.0.1${req.url.startsWith('/') ? req.url : '/'}`)
+    const route = requestUrl.pathname
+    if (req.method === 'POST' && localRoutes.has(route)) {
+      const auth = resolveHost(req.headers.authorization, HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
+      if (!auth.ok) return sendJson(res, 401, { error: `Unauthorized: ${auth.reason}` })
+      const maxBytes = route === '/kos/sync-delta' ? 16 * 1024 * 1024 : 64 * 1024
+      const chunks = []
+      let bytes = 0
+      let p
+      try {
+        for await (const chunk of req) {
+          bytes += chunk.length
+          if (bytes > maxBytes) {
+            res.setHeader('Connection', 'close')
+            return sendJson(res, 413, { error: 'request_too_large' })
+          }
+          chunks.push(chunk)
+        }
+        p = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        if (!p || typeof p !== 'object' || Array.isArray(p)) throw new TypeError()
+      } catch {
+        if (!res.destroyed) sendJson(res, 400, { error: 'invalid_json' })
+        return
+      }
+      try {
+        if (route === '/kos/sync-delta' || route === '/kos/upsert') {
+          const result = route === '/kos/sync-delta' ? kosStore.syncDelta(p) : kosStore.upsertCard(p.card ?? p)
+          refreshKosHealth()
+          return sendJson(res, 200, result)
+        }
+        if (route === '/kos/recall-keys') {
+          const result = kosStore.recordRecallKey(p)
+          return sendJson(res, result.ok ? 200 : result.error === 'card_not_found' ? 404 : 400, result)
+        }
+        if (typeof p.query !== 'string') return sendJson(res, 400, { error: 'query (string) is required' })
+        const teamOnly = route === '/kos/recall'
+        const host = auth.host || DEFAULT_HOST
+        const { context } = teamOnly ? { context: { namespace: 'team' } } : requestPrivacy(req, requestUrl.searchParams, p, host)
+        if (HOST_TOKENS.size && (!auth.authed || auth.host !== PRIMARY_HOST)) context.callerRole = 'member'
+        const result = await runUnifiedPromptRecall({
+          ...context, teamOnly, query: p.query, limit: p.limit, budget: p.budget, includeResearch: p.includeResearch,
+          requireExplicitChannel: requiresExplicitChannel(host),
+          maxStaleMs: Number.isFinite(p.maxStaleMs) && p.maxStaleMs >= 0 ? p.maxStaleMs : undefined,
+          deadlineMs: p.deadlineMs ?? p.deadline_ms, sessionId: p.sessionId ?? p.session_id,
+          sources: p.sources, includeLocations: p.include_locations !== false,
+          embeddingConfig, embeddingCompatibility: () => embeddingCompatibility, embedCache, kosStore,
+          personalRecallFn: options => federatedPersonalRecall({ ...options, includeVectors: true }),
+        })
+        return sendJson(res, result.status ?? 200, result)
+      } catch (error) {
+        const badInput = error instanceof TypeError || error instanceof SyntaxError || error.code?.startsWith('SQLITE_CONSTRAINT')
+        if (!badInput) console.error(`[mneme] local memory request failed (${error.code ?? error.name})`)
+        return sendJson(res, badInput ? 400 : 500, { ok: false, error: badInput ? 'invalid_request' : 'local_memory_failed' })
+      }
+    }
+    if (req.method === 'GET' && (route === '/locations' || route === '/path' || route.startsWith('/path/'))) {
+      const send = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(body))
+      }
+      const auth = resolveHost(req.headers.authorization, HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
+      if (!auth.ok) return send(401, { error: `Unauthorized: ${auth.reason}` })
+      const { policy } = requestPrivacy(req, requestUrl.searchParams, {}, auth.host)
+      if (!policy.allowed) return send(policy.status, blockedPersonalResult(policy))
+      let key
+      if (route !== '/locations') {
+        try {
+          key = (route === '/path' ? requestUrl.searchParams.get('q') || '' : decodeURIComponent(route.slice(6))).trim()
+        } catch {
+          return send(400, { ok: false, error: 'invalid_key' })
+        }
+      }
+      try {
+        const { locations, byKey } = getCachedLocations()
+        if (route === '/locations') {
+          const kind = requestUrl.searchParams.get('kind')
+          return send(200, { ok: true, locations: kind ? locations.filter(row => row.kind === kind) : locations })
+        }
+        const location = byKey.get(key)
+        return location ? send(200, { ok: true, location }) : send(404, { ok: false, error: 'not_found' })
+      } catch (error) {
+        console.error(`[mneme] location lookup failed: ${error.message}`)
+        return send(500, { ok: false, error: 'location_lookup_failed' })
+      }
     }
 
     // ── POST /recall — plain-JSON recall for out-of-process callers ──
@@ -648,7 +893,7 @@ if (useHttp) {
       return
     }
 
-    if (req.url === '/recall' && req.method === 'POST') {
+    if ((route === '/recall' || route === '/federated-recall') && req.method === 'POST') {
       const auth = resolveHost(req.headers['authorization'], HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
       if (!auth.ok) {
         res.writeHead(401, { 'Content-Type': 'application/json' })
@@ -665,14 +910,16 @@ if (useHttp) {
       })
       req.on('end', async () => {
         if (tooBig) return
+        let p
+        try { p = JSON.parse(body || '{}') } catch { return sendJson(res, 400, { error: 'invalid_json' }) }
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return sendJson(res, 400, { error: 'invalid_json' })
+        const { context, policy } = requestPrivacy(req, requestUrl.searchParams, p, auth.host)
+        if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
         try {
-          const p = JSON.parse(body || '{}')
           if (typeof p.query !== 'string') {
-            res.writeHead(400, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ error: 'query (string) is required' }))
-            return
+            return sendJson(res, 400, { error: 'query (string) is required' })
           }
-          const result = await recallForClients({
+          const options = {
             query: p.query,
             limit: Number.isFinite(p.limit) ? p.limit : 10,
             minImportance: Number.isFinite(p.min_importance) ? p.min_importance : 0,
@@ -688,12 +935,21 @@ if (useHttp) {
             // it is, but the host comes from the token, never from the body.
             source: typeof p.source === 'string' ? p.source.slice(0, 64) : 'http',
             sessionId: typeof p.session_id === 'string' ? p.session_id.slice(0, 128) : null,
-          })
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify(result))
+          }
+          const includeLocations = p.include_locations !== false
+          if (route === '/federated-recall' || p.federated === true) {
+            const result = await federatedPersonalRecall({
+              ...options, ...context, sources: p.sources, includeLocations,
+              mnemeRecallFn: request => recallForClients({ ...options, ...request }),
+            })
+            return sendJson(res, result.status, result)
+          }
+          const result = await recallForClients(options)
+          if (includeLocations) result.locations = matchLocationsInPrompt(p.query, getCachedLocations().locations)
+          sendJson(res, 200, result)
         } catch (e) {
-          res.writeHead(500, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: e.message }))
+          console.error(`[mneme] recall failed: ${e.message}`)
+          sendJson(res, 500, { error: 'recall_failed' })
         }
       })
       return
@@ -713,18 +969,21 @@ if (useHttp) {
           return
         }
 
+        const { context: reqPrivacyContext, policy } = requestPrivacy(req, requestUrl.searchParams, {}, auth.host || DEFAULT_HOST)
+        if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
+
         const sessionId = req.headers['mcp-session-id']
         let entry = sessionId ? sessions.get(sessionId) : null
         if (entry) {
-          entry.lastUsed = Date.now()  // 复用 session：刷新活跃时间
+          touchSession(entry)
           // A session's host is bound at creation and every write on it is stamped
           // with that host. If a later request on the same session presents a token
           // mapping to a different host, the binding and the evidence disagree —
-          // exactly the case channel-derived provenance exists to prevent. Reject
-          // under enforce; keep the binding but say so loudly otherwise, because
-          // the silent version is provenance drifting with no signal at all.
-          if (auth.authed && entry.host !== auth.host) {
-            if (AUTH_MODE === 'enforce') {
+          // exactly the case channel-derived provenance exists to prevent.
+          // A daemon must never inherit another host's privacy defaults.
+          const daemon = requiresExplicitChannel(auth.host)
+          if (entry.host !== auth.host && (auth.authed || daemon)) {
+            if (AUTH_MODE === 'enforce' || daemon) {
               res.writeHead(401, { 'Content-Type': 'text/plain' })
               res.end(`Unauthorized: session bound to host '${entry.host}', token maps to '${auth.host}'`)
               return
@@ -738,22 +997,25 @@ if (useHttp) {
           // Note: a single McpServer instance shared across multiple transports
           // is unsafe for tool registry (SDK design), so each session gets a new
           // server with the same tools registered.
-          const newServer = createServer(auth.host || DEFAULT_HOST)
+          const host = auth.host || DEFAULT_HOST
+          const newServer = createServer(host, { transportMode: 'http' })
           const newTransport = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => randomUUID(),
             onsessioninitialized: (newSessionId) => {
-              sessions.set(newSessionId, { transport: newTransport, server: newServer, lastUsed: Date.now() })
+              const session = { transport: newTransport, server: newServer, host }
+              touchSession(session)
+              sessions.set(newSessionId, session)
               console.error(`[mneme] session opened: ${newSessionId.slice(0, 8)} (total=${sessions.size})`)
             },
             onsessionclosed: (closedSessionId) => {
-              sessions.delete(closedSessionId)
+              dropSession(closedSessionId)
               console.error(`[mneme] session closed: ${closedSessionId.slice(0, 8)} (total=${sessions.size})`)
             },
           })
           await newServer.connect(newTransport)
-          entry = { transport: newTransport, server: newServer, lastUsed: Date.now() }
+          entry = { transport: newTransport, server: newServer, host, lastUsed: Date.now() }
         }
-        await entry.transport.handleRequest(req, res)
+        await mcpRequestContext.run({ host: entry.host, context: reqPrivacyContext }, () => entry.transport.handleRequest(req, res))
       } catch (e) {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'text/plain' })
@@ -768,8 +1030,9 @@ if (useHttp) {
   })
 
   httpServer.listen(PORT, HOST, () => {
-    console.error(`[mneme] HTTP MCP server listening on http://${HOST}:${PORT}/mcp (PID ${process.pid})`)
-    console.error(`[mneme] Health: http://${HOST}:${PORT}/health`)
+    const port = httpServer.address().port
+    console.error(`[mneme] HTTP MCP server listening on http://${HOST}:${port}/mcp (PID ${process.pid})`)
+    console.error(`[mneme] Health: http://${HOST}:${port}/health`)
     console.error(`[mneme] Session idle cleanup: ${SESSION_IDLE_MS / 60000}min timeout, scan every ${SESSION_CLEANUP_INTERVAL_MS / 1000}s`)
   })
 
@@ -780,7 +1043,7 @@ if (useHttp) {
     for (const [id, entry] of sessions) {
       if (now - entry.lastUsed > SESSION_IDLE_MS) {
         try { entry.transport?.close?.() } catch {}
-        sessions.delete(id)
+        dropSession(id)
         cleaned++
       }
     }
@@ -797,9 +1060,15 @@ if (useHttp) {
   process.on('SIGINT', () => httpGracefulExit('SIGINT'))
   process.on('SIGTERM', () => httpGracefulExit('SIGTERM'))
   process.on('SIGHUP', () => httpGracefulExit('SIGHUP'))
+  if (process.connected) {
+    process.on('message', message => {
+      if (message?.type === 'shutdown') httpGracefulExit(message.signal)
+    })
+    process.on('disconnect', () => httpGracefulExit('supervisor disconnected'))
+  }
 } else {
   // ── stdio transport (legacy fallback) ────────────────────────
-  const stdioServer = createServer()
+  const stdioServer = createServer(DEFAULT_HOST, { transportMode: 'stdio' })
   const transport = new StdioServerTransport()
   await stdioServer.connect(transport)
 

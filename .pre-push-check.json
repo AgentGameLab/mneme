@@ -1,0 +1,16 @@
+{
+  "commands": [
+    [
+      "node",
+      "--test",
+      "--test-concurrency=1",
+      "w1-3-locald-team.test.mjs",
+      "personal-federation.test.mjs",
+      "personal-hygiene.test.mjs",
+      "split-conversations.test.mjs",
+      "startup-and-fallback.test.mjs",
+      "hooks/prompt-recall.test.mjs",
+      "mcp-server-auth.test.mjs"
+    ]
+  ]
+}

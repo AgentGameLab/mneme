@@ -144,14 +144,13 @@ const post = async (body, init = {}) => {
     req.on('end', () => {
       try { sawRequest = JSON.parse(b) } catch {}
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      // Two hits, not one: the hook only injects once it has minConsensus (2)
-      // of them, so a single-hit stub would exit silently and look like the
-      // HTTP path failed.
+      // Keep the sentinel unique to HTTP while providing lexical evidence
+      // for the prompt's Mneme and recall query.
       const hit = (id, content) => ({ id, content, summary: null, importance: 9,
         memory_level: 'meta_knowledge', memory_type: 'long_term', tags: [], score: 1,
         created_at: Date.now(), recall_sources: [], vec_distance: null })
       res.end(JSON.stringify({
-        hits: [hit(999901, 'SENTINEL-FROM-STUB-SERVER'), hit(999902, 'SENTINEL-FROM-STUB-SERVER-2')],
+        hits: [hit(999901, 'Mneme recall SENTINEL-FROM-STUB-SERVER'), hit(999902, 'Mneme memory SENTINEL-FROM-STUB-SERVER-2')],
         count: 2, requested_limit: 5, effective_limit: 5, candidate_limit: 30, capped: false, trace_id: null,
       }))
     })
