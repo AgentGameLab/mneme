@@ -73,13 +73,18 @@ if (process.env.MNEME_LOAD_ENV_FILE !== '0') loadMnemeEnv()
 initMemory()
 setInterval(expireMemories, 10 * 60 * 1000).unref()
 
-// Startup self-heal sweep: backfill missing content_vector on active memories.
-// Fire-and-forget, doesn't block server startup; no-op when embedding is
-// unconfigured. Complements the .env.local load above so restarts patch the
-// windows during which writes went through paths that skipped embedding.
-embedMissingVectors(500).then(r => {
-  if (r.embedded || r.failed) console.error(`[mneme] startup self-heal: embedded ${r.embedded}, failed ${r.failed}, scanned ${r.scanned}`)
-}).catch(e => console.error(`[mneme] startup self-heal failed: ${e.message}`))
+let startupEmbedBackfillTimer
+function scheduleStartupEmbedBackfill() {
+  if (process.env.MNEME_STARTUP_EMBED_BACKFILL === '0') return
+  const rawDelay = process.env.MNEME_STARTUP_EMBED_BACKFILL_DELAY_MS ?? ''
+  const delay = Number(rawDelay)
+  const delayMs = /^\d+$/.test(rawDelay) && delay <= 2_147_483_647 ? delay : 1500
+  startupEmbedBackfillTimer = setTimeout(() => {
+    embedMissingVectors(500).then(r => {
+      if (r.embedded || r.failed) console.error(`[mneme] startup self-heal: embedded ${r.embedded}, failed ${r.failed}, scanned ${r.scanned}`)
+    }).catch(e => console.error(`[mneme] startup self-heal failed: ${e.message}`))
+  }, delayMs).unref()
+}
 
 // Migration 013 background runner: memories.content_vector JSON -> Float32 BLOB
 // (vector-codec.mjs). It lives here rather than in initMemory() because this is
@@ -691,6 +696,7 @@ let embedCache = null
 let kosStore = null
 
 const gracefulExit = (reason) => {
+  clearTimeout(startupEmbedBackfillTimer)
   try { if (httpServer) httpServer.close() } catch {}
   try { embedCache?.close() } catch {}
   try { kosStore?.close() } catch {}
@@ -1034,6 +1040,7 @@ if (useHttp) {
     console.error(`[mneme] HTTP MCP server listening on http://${HOST}:${port}/mcp (PID ${process.pid})`)
     console.error(`[mneme] Health: http://${HOST}:${port}/health`)
     console.error(`[mneme] Session idle cleanup: ${SESSION_IDLE_MS / 60000}min timeout, scan every ${SESSION_CLEANUP_INTERVAL_MS / 1000}s`)
+    scheduleStartupEmbedBackfill()
   })
 
   // Idle session cleanup interval — kicks dead transports out of sessions Map
@@ -1071,6 +1078,7 @@ if (useHttp) {
   const stdioServer = createServer(DEFAULT_HOST, { transportMode: 'stdio' })
   const transport = new StdioServerTransport()
   await stdioServer.connect(transport)
+  scheduleStartupEmbedBackfill()
 
   // Guard: cc session exits typically just close stdio without sending signals,
   // so we must listen for stdin end/close to actively exit. Otherwise mcp-server

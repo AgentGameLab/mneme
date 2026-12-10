@@ -9,6 +9,7 @@
       "personal-hygiene.test.mjs",
       "split-conversations.test.mjs",
       "startup-and-fallback.test.mjs",
+      "locald-startup-hotfix.test.mjs",
       "hooks/prompt-recall.test.mjs",
       "mcp-server-auth.test.mjs"
     ]
