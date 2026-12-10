@@ -6,13 +6,14 @@ import { dirname, resolve } from 'node:path'
 const cooldownMs = 5 * 60 * 1000
 export const cliDeadlineMs = 600
 
-function warnFallback({ stateDir, httpUrl }, home, body, err) {
-  const reason = 'http_fallback'
-  const state = resolve(stateDir, `.${body.source}-${reason}`)
-  const lock = `${state}.lock`
-  const logPath = process.env.MNEME_WARN_LOG_PATH || resolve(home, '.claude', 'hooks', 'hook-warn.jsonl')
+function warnFallback({ stateDir, httpUrl }, home, body, err, reason = 'http_fallback') {
+  if (!stateDir) return
+  let lock
   let fd
   try {
+    const state = resolve(stateDir, `.${body.source}-${reason}`)
+    lock = `${state}.lock`
+    const logPath = process.env.MNEME_WARN_LOG_PATH || resolve(home, '.claude', 'hooks', 'hook-warn.jsonl')
     mkdirSync(stateDir, { recursive: true })
     try {
       fd = openSync(lock, 'wx')
@@ -74,6 +75,7 @@ export async function recallOverHttp(cfg, home, body, { headers: requestHeaders 
         // Authentication and privacy denials must survive the CLI fallback.
         if (response.statusCode === 401 || response.statusCode === 403) {
           response.destroy()
+          warnFallback(cfg, home, body, 'HTTP ' + response.statusCode, 'http_auth_denied')
           resolveReply({ payload: { hits: [] } })
           return
         }

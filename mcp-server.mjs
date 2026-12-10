@@ -19,6 +19,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { z } from 'zod'
 import http from 'node:http'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -53,7 +54,7 @@ import { parseHostTokens, resolveAuthMode, resolveHost } from './auth.mjs'
 import { repairTagLeak } from './tag-leak-repair.mjs'
 import { recallClaudeMarkdownMemory } from './lib/claude-markdown-memory.mjs'
 import { loadMnemeEnv } from './mneme-env.mjs'
-import { blockedPersonalResult, enforcePrivacyPolicy, federatedPersonalRecall } from './lib/personal-federation.mjs'
+import { blockedPersonalResult, enforcePrivacyPolicy, federatedPersonalRecall, mergePrivacyContexts, resolveEnvPrivacy } from './lib/personal-federation.mjs'
 import { matchLocationsInPrompt } from './hooks/prompt-recall-trigger.mjs'
 
 // ── Load .env.local BEFORE initMemory() ────────────────────────────────
@@ -139,7 +140,9 @@ const privacyFields = [
   ['callerRole', ['caller_role', 'callerRole'], 'x-caller-role'],
 ]
 const daemonHosts = new Set((process.env.MNEME_DAEMON_HOSTS || '').split(',').map(host => host.trim()).filter(Boolean))
+if (daemonHosts.size > 0) console.error(`[mneme] daemon hosts: [${[...daemonHosts].join(', ')}]`)
 const requiresExplicitChannel = hostId => daemonHosts.has(hostId) || /^(?:daemon|feishu|scheduler|cron|bot|group)(?:[-_]|$)/i.test(hostId)
+const mcpRequestContext = new AsyncLocalStorage()
 
 function requestPrivacy(req, params, body = {}, hostId) {
   const context = {}
@@ -168,11 +171,30 @@ function sendJson(res, status, body) {
 // Why factory: HTTP stateful multi-client mode requires per-session McpServer
 // (SDK design: transport ↔ server is 1:1, sharing tool registry across transports
 // is unsafe). Stdio mode also calls createServer() once for symmetry.
-function createServer(hostId = DEFAULT_HOST) {
+function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
   const s = new McpServer({
     name: SERVER_NAME,
     version: SERVER_VERSION,
   })
+
+  function checkPersonalToolPolicy(toolContext = {}) {
+    const daemonHost = requiresExplicitChannel(hostId)
+    const envPrivacy = transportMode === 'stdio' ? resolveEnvPrivacy(process.env) : null
+    if (envPrivacy?.policy.reason === 'untrusted_context') return envPrivacy.policy
+
+    const context = envPrivacy?.context || mcpRequestContext.getStore()?.context || {}
+    const requireExplicitChannel = daemonHost || Boolean(envPrivacy?.daemonSession)
+    // A tool argument cannot supply the explicit channel required from the caller's environment or transport.
+    if (requireExplicitChannel && context.channelContext === undefined) {
+      return enforcePrivacyPolicy(context, { requireExplicitChannel })
+    }
+    return mergePrivacyContexts(context, toolContext, { requireExplicitChannel }).policy
+  }
+
+  function blockedToolResponse(policy) {
+    const blocked = blockedPersonalResult(policy)
+    return { structuredContent: blocked, content: [{ type: 'text', text: JSON.stringify(blocked) }] }
+  }
 
   // ── Tool: recall_memory ─────────────────────────────────────
   s.tool(
@@ -184,6 +206,8 @@ function createServer(hostId = DEFAULT_HOST) {
       category: z.enum(['general', 'people', 'project', 'decision', 'feedback', 'bug', 'relationship', 'skill', 'preference']).optional().describe('Filter by category (optional)'),
     },
     async ({ query, limit = 8, category }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const ctx = await buildMemoryContext({
         query,
         memoryLimit: limit,
@@ -215,8 +239,9 @@ function createServer(hostId = DEFAULT_HOST) {
     },
     async ({ channel_context, caller_role, ...opts }) => {
       const context = { namespace: opts.namespace, channelContext: channel_context, callerRole: caller_role }
-      const policy = enforcePrivacyPolicy(context, { requireExplicitChannel: requiresExplicitChannel(hostId) })
-      const result = policy.allowed ? await federatedPersonalRecall({ ...opts, ...context }) : blockedPersonalResult(policy)
+      const policy = checkPersonalToolPolicy(context)
+      if (!policy.allowed) return blockedToolResponse(policy)
+      const result = await federatedPersonalRecall({ ...opts, ...context })
       return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] }
     },
   )
@@ -234,6 +259,8 @@ function createServer(hostId = DEFAULT_HOST) {
       project: z.string().max(200).optional().describe('Exact Claude project-directory name filter, for example E--project'),
     },
     async ({ query, limit = 8, project }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const result = recallClaudeMarkdownMemory({ query, limit, project })
       return {
         content: [{
@@ -255,6 +282,8 @@ function createServer(hostId = DEFAULT_HOST) {
       trace_id: z.string().min(1).describe('Trace id emitted in the memory-citation-contract block'),
     },
     async ({ trace_id }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const trace = getRecallTrace(trace_id)
       return {
         content: [{
@@ -272,12 +301,11 @@ function createServer(hostId = DEFAULT_HOST) {
       trace_id: z.string().min(1).describe('Trace id emitted in the memory-citation-contract block'),
       text: z.string().max(100_000).describe('Generated text whose [id:N] citations should be validated'),
     },
-    async ({ trace_id, text }) => ({
-      content: [{
-        type: 'text',
-        text: JSON.stringify(validateMemoryReferences(text, trace_id), null, 2),
-      }],
-    })
+    async ({ trace_id, text }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
+      return { content: [{ type: 'text', text: JSON.stringify(validateMemoryReferences(text, trace_id), null, 2) }] }
+    }
   )
 
   // ── Tool: store_memory ──────────────────────────────────────
@@ -418,6 +446,8 @@ function createServer(hostId = DEFAULT_HOST) {
       include_deleted: z.boolean().optional().default(false).describe('Include soft-deleted memories. Default false. Use true for audit / prior_versions chain inspection.'),
     },
     async ({ ids, include_deleted = false }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const rows = getMemoriesByIds(ids, { includeDeleted: include_deleted })
       if (rows.length === 0) {
         return { content: [{ type: 'text', text: '(no memories found for the given ids)' }] }
@@ -531,6 +561,8 @@ function createServer(hostId = DEFAULT_HOST) {
       name_or_alias: z.string().describe('Either the location primary name or one of its aliases'),
     },
     async ({ name_or_alias }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const row = getLocation(name_or_alias)
       if (!row) {
         return { content: [{ type: 'text', text: `(no location registered for "${name_or_alias}")` }] }
@@ -573,6 +605,8 @@ function createServer(hostId = DEFAULT_HOST) {
       kind: z.enum(['dir', 'file', 'glob_root', 'executable', 'url', 'other']).optional().describe('Filter by kind'),
     },
     async ({ kind }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const rows = listLocations({ kind })
       if (rows.length === 0) {
         return { content: [{ type: 'text', text: '(no path aliases registered yet)' }] }
@@ -800,9 +834,7 @@ if (useHttp) {
           return
         }
 
-        // The federated tool checks its own channel argument. The transport
-        // must also accept initialization and discovery without that argument.
-        const { policy } = requestPrivacy(req, requestUrl.searchParams)
+        const { context: reqPrivacyContext, policy } = requestPrivacy(req, requestUrl.searchParams, {}, auth.host || DEFAULT_HOST)
         if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
 
         const sessionId = req.headers['mcp-session-id']
@@ -831,7 +863,7 @@ if (useHttp) {
           // is unsafe for tool registry (SDK design), so each session gets a new
           // server with the same tools registered.
           const host = auth.host || DEFAULT_HOST
-          const newServer = createServer(host)
+          const newServer = createServer(host, { transportMode: 'http' })
           const newTransport = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => randomUUID(),
             onsessioninitialized: (newSessionId) => {
@@ -846,7 +878,7 @@ if (useHttp) {
           await newServer.connect(newTransport)
           entry = { transport: newTransport, server: newServer, host, lastUsed: Date.now() }
         }
-        await entry.transport.handleRequest(req, res)
+        await mcpRequestContext.run({ host: entry.host, context: reqPrivacyContext }, () => entry.transport.handleRequest(req, res))
       } catch (e) {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'text/plain' })
@@ -899,7 +931,7 @@ if (useHttp) {
   }
 } else {
   // ── stdio transport (legacy fallback) ────────────────────────
-  const stdioServer = createServer()
+  const stdioServer = createServer(DEFAULT_HOST, { transportMode: 'stdio' })
   const transport = new StdioServerTransport()
   await stdioServer.connect(transport)
 

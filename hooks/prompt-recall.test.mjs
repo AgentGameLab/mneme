@@ -2,13 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DAEMON_ENV_MARKERS } from '../lib/personal-federation.mjs'
 
 async function runRecall(t, hits, prompt = '看下为何耗这么多token', {
-  locations, stateDir, env = {}, requests = [], status = 200,
+  locations, stateDir, env = {}, requests = [], status = 200, toolInput,
 } = {}) {
   const ownsState = !stateDir
   stateDir ??= mkdtempSync(join(tmpdir(), 'mneme-relevance-'))
@@ -22,10 +23,21 @@ async function runRecall(t, hits, prompt = '看下为何耗这么多token', {
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => { server.close(); if (ownsState) rmSync(stateDir, { recursive: true, force: true }) })
+  const childEnv = {
+    ...process.env, HOME: stateDir, USERPROFILE: stateDir,
+    MNEME_ENV_FILE: join(stateDir, '.env.local'), MNEME_WARN_LOG_PATH: join(stateDir, 'warnings.jsonl'),
+    MNEME_DB_PATH: join(stateDir, 'fixture.db'), TOKENMEM_DB_PATH: join(stateDir, 'fixture.db'),
+    MNEME_HOST_TOKEN: '', EMBEDDING_API_KEY: '',
+  }
+  for (const key of [...DAEMON_ENV_MARKERS,
+    'MNEME_NAMESPACE', 'XQQ_MEMORY_NAMESPACE', 'MNEME_CHANNEL_CONTEXT', 'XQQ_CHANNEL_CONTEXT',
+    'MNEME_CALLER_ROLE', 'XQQ_CALLER_ROLE',
+  ]) delete childEnv[key]
+  const hook = fileURLToPath(new URL(toolInput ? './tool-recall-pre.mjs' : './prompt-recall.mjs', import.meta.url))
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [fileURLToPath(new URL('./prompt-recall.mjs', import.meta.url))], {
+    const child = spawn(process.execPath, [hook], {
       env: {
-        ...process.env, ...env, MNEME_HTTP_URL: `http://127.0.0.1:${server.address().port}/recall`,
+        ...childEnv, ...env, MNEME_HTTP_URL: `http://127.0.0.1:${server.address().port}/recall`,
         MNEME_STATE_DIR: stateDir,
       },
       timeout: 5000,
@@ -38,7 +50,7 @@ async function runRecall(t, hits, prompt = '看下为何耗这么多token', {
       if (code !== 0) { reject(new Error(`hook exited ${code}: ${stderr}`)); return }
       resolve(stdout)
     })
-    child.stdin.end(JSON.stringify({ session_id: 'relevance-test', prompt }))
+    child.stdin.end(JSON.stringify({ session_id: 'relevance-test', prompt, ...toolInput }))
   })
 }
 
@@ -81,18 +93,56 @@ test('daemon recall requires explicit trusted context before HTTP or CLI', async
   assert.equal(existsSync(spawned), false)
 
   assert.equal(await run({}, 403), '')
+  assert.equal(await run({}, 403), '')
+  assert.equal(await run({}, 401), '')
   assert.equal(existsSync(spawned), false)
+  assert.equal(await run({}, 503), '')
+  assert.equal(existsSync(spawned), true)
+  const warnings = readFileSync(options.env.MNEME_WARN_LOG_PATH, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(warnings.map(({ reason, err }) => ({ reason, err })), [
+    { reason: 'http_auth_denied', err: 'HTTP 403' },
+    { reason: 'http_fallback', err: 'HTTP 503' },
+  ])
+  assert.ok(existsSync(join(stateDir, '.mneme-prompt-recall-http_auth_denied')))
+  assert.ok(existsSync(join(stateDir, '.mneme-prompt-recall-http_fallback')))
 
   const allowed = await run({
     FEISHU_CHAT_ID: 'oc_1', XQQ_MEMORY_NAMESPACE: 'personal',
     MNEME_CHANNEL_CONTEXT: 'dm_owner', XQQ_CALLER_ROLE: 'owner',
   })
-  assert.equal(requests.length, 2)
-  assert.equal(requests[1]['x-memory-namespace'], 'personal')
-  assert.equal(requests[1]['x-channel-context'], 'dm_owner')
-  assert.equal(requests[1]['x-caller-role'], 'owner')
+  assert.equal(requests.length, 5)
+  assert.equal(requests.at(-1)['x-memory-namespace'], 'personal')
+  assert.equal(requests.at(-1)['x-channel-context'], 'dm_owner')
+  assert.equal(requests.at(-1)['x-caller-role'], 'owner')
   assert.match(allowed, /\[id:4 /)
   assert.match(allowed, /\/private\/art/)
+})
+
+test('tool recall blocks daemon reads before alias lookup or HTTP and forwards verified owner headers', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'mneme-tool-hook-privacy-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  const cli = join(stateDir, 'cli.mjs')
+  const spawned = join(stateDir, 'cli-spawned')
+  writeFileSync(cli, "import { writeFileSync } from 'node:fs'\nwriteFileSync(process.env.TEST_CLI_SPAWNED, '')\n", 'utf8')
+  const requests = []
+  const run = (env, pattern) => runRecall(t, [hit(9, 'Tool recall fixture')], undefined, {
+    stateDir, requests, env: { MNEME_INDEX_PATH: cli, TEST_CLI_SPAWNED: spawned, XQQ_DAEMON_SESSION: '1', ...env },
+    toolInput: { tool_name: 'Grep', tool_input: { pattern } },
+  })
+  assert.equal(await run({}, 'privatealias'), '')
+  assert.equal(await run({ XQQ_CHANNEL_CONTEXT: 'group_chat', XQQ_CALLER_ROLE: 'member' }, 'privatealias'), '')
+  assert.equal(requests.length, 0)
+  assert.equal(existsSync(spawned), false)
+
+  const stdout = await run({
+    XQQ_MEMORY_NAMESPACE: 'personal', XQQ_CHANNEL_CONTEXT: 'dm_owner', XQQ_CALLER_ROLE: 'owner',
+  }, 'fixture.query')
+  assert.match(stdout, /Tool recall fixture/)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0]['x-memory-namespace'], 'personal')
+  assert.equal(requests[0]['x-channel-context'], 'dm_owner')
+  assert.equal(requests[0]['x-caller-role'], 'owner')
+  assert.equal(existsSync(spawned), false)
 })
 
 test('one directly relevant hit survives without a count heuristic', async t => {

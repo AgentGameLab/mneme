@@ -38,7 +38,10 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from '
 import { resolve, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
+import { resolveEnvPrivacy } from '../lib/personal-federation.mjs'
 
+const { headers: privacyHeaders, policy } = resolveEnvPrivacy(process.env)
+if (!policy.allowed) process.exit(0)
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.USERPROFILE || process.env.HOME || __dirname
 
@@ -195,7 +198,7 @@ async function runRecall(query, sessionId) {
     // degrades inside it rather than us aborting into a cold spawn. This hook
     // fires per tool call, so it mattered at least as much as the prompt one.
     deadline_ms: Math.max(300, CFG.httpTimeoutMs - 100),
-  })
+  }, { headers: privacyHeaders })
   if (viaHttp) return viaHttp
 
   const args = [

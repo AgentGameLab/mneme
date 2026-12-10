@@ -8,13 +8,46 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ensureSimpleExtension } from './index.mjs'
-import { detectContradictions, enforcePrivacyPolicy, federatedPersonalRecall, invalidateFederationCache } from './lib/personal-federation.mjs'
+import { DAEMON_ENV_MARKERS, detectContradictions, enforcePrivacyPolicy, federatedPersonalRecall, invalidateFederationCache, mergePrivacyContexts, resolveEnvPrivacy } from './lib/personal-federation.mjs'
 
 const canary = 'orchidvaultmarker'
 const location = { name: 'archive', path: 'https://archive.invalid', kind: 'url', aliases: ['orchidvault'], notes: canary }
 const serverPath = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
+const ownerChannel = { 'X-Channel-Context': 'dm_owner', 'X-Caller-Role': 'owner' }
+
+function serverEnv({ root, claude, codex }) {
+  const env = {
+    ...process.env, HOME: root, USERPROFILE: root, TOKENMEM_DB_PATH: join(root, 'main.db'),
+    TOKENMEM_CONV_DB_PATH: join(root, 'conversations.db'), MNEME_CLAUDE_MEMORY_DIRS: claude,
+    MNEME_CODEX_MEMORY_DIRS: codex, MNEME_ENV_FILE: join(root, '.env.local'), EMBEDDING_API_KEY: '',
+    MNEME_DEFAULT_HOST: 'cc', MNEME_DAEMON_HOSTS: '',
+  }
+  for (const key of [...DAEMON_ENV_MARKERS,
+    'MNEME_NAMESPACE', 'XQQ_MEMORY_NAMESPACE', 'MNEME_CHANNEL_CONTEXT', 'XQQ_CHANNEL_CONTEXT',
+    'MNEME_CALLER_ROLE', 'XQQ_CALLER_ROLE',
+  ]) delete env[key]
+  return env
+}
+
+function seedPersonalDb(dbPath) {
+  const db = new Database(dbPath)
+  try {
+    ensureSimpleExtension(db)
+    const { lastInsertRowid } = db.prepare('INSERT INTO memories(content, summary) VALUES (?, ?)').run(canary, canary)
+    db.prepare('INSERT INTO locations(name, path, kind, aliases, notes) VALUES (?, ?, ?, ?, ?)')
+      .run(location.name, location.path, location.kind, JSON.stringify(location.aliases), location.notes)
+    return lastInsertRowid
+  } finally { db.close() }
+}
+
+function accessCount(dbPath) {
+  const db = new Database(dbPath, { readonly: true })
+  try { return db.prepare('SELECT access_count FROM memories WHERE content = ?').pluck().get(canary) }
+  finally { db.close() }
+}
 
 function fixtures(t) {
   const root = mkdtempSync(join(tmpdir(), 'mneme-federation-'))
@@ -121,17 +154,37 @@ test('contradictions require a shared subject and matching polarity category', (
   assert.equal(detectContradictions([norm, { ...active, content: 'Atlas is forbidden without a checkpoint.' }]).length, 1)
 })
 
+test('environment and tool privacy context retain restrictive values and reject untrusted values', () => {
+  for (const marker of DAEMON_ENV_MARKERS) {
+    const resolved = resolveEnvPrivacy({ [marker]: '1' })
+    assert.equal(resolved.daemonSession, true)
+    assert.equal(resolved.policy.reason, 'daemon_host_requires_explicit_context')
+  }
+  const resolved = resolveEnvPrivacy({
+    MNEME_NAMESPACE: 'personal', XQQ_MEMORY_NAMESPACE: 'team',
+    MNEME_CHANNEL_CONTEXT: 'dm_owner', XQQ_CHANNEL_CONTEXT: 'group_chat',
+    MNEME_CALLER_ROLE: 'owner', XQQ_CALLER_ROLE: 'unknown',
+  })
+  assert.deepEqual(resolved.headers, {
+    'X-Memory-Namespace': 'team', 'X-Channel-Context': 'group_chat', 'X-Caller-Role': 'unknown',
+  })
+  const ownerContext = { namespace: 'personal', channelContext: 'dm_owner', callerRole: 'owner' }
+  const merged = mergePrivacyContexts(resolved.context, ownerContext)
+  assert.deepEqual(merged.context, resolved.context)
+  assert.equal(merged.policy.reason, 'namespace_team_excludes_personal')
+  assert.equal(resolveEnvPrivacy({ MNEME_NAMESPACE: 'team', XQQ_CALLER_ROLE: '' }).policy.reason, 'untrusted_context')
+  assert.equal(mergePrivacyContexts(resolved.context, { callerRole: null }).policy.reason, 'untrusted_context')
+  assert.equal(mergePrivacyContexts(ownerContext, { channelContext: 'team_only' }).policy.status, 403)
+})
+
 test('warm HTTP and MCP enforce privacy and return registered locations for the owner', async t => {
-  const { root, claude, codex } = fixtures(t)
-  const dbPath = join(root, 'main.db')
-  const convDbPath = join(root, 'conversations.db')
+  const env = serverEnv(fixtures(t))
+  const { TOKENMEM_DB_PATH: dbPath, TOKENMEM_CONV_DB_PATH: convDbPath } = env
   const ownerAuth = { Authorization: 'Bearer tok-owner' }
   const daemonAuth = { Authorization: 'Bearer tok-d' }
   const child = spawn(process.execPath, [serverPath, '--transport=http', '--port=0'], {
     env: {
-      ...process.env, HOME: root, USERPROFILE: root, TOKENMEM_DB_PATH: dbPath, TOKENMEM_CONV_DB_PATH: convDbPath,
-      MNEME_CLAUDE_MEMORY_DIRS: claude, MNEME_CODEX_MEMORY_DIRS: codex, MNEME_AUTH: 'enforce', EMBEDDING_API_KEY: '',
-      MNEME_ENV_FILE: join(root, '.env.local'), MNEME_HOST_TOKENS: 'owner=tok-owner,daemon=tok-d,worker=tok-w',
+      ...env, MNEME_AUTH: 'enforce', MNEME_HOST_TOKENS: 'owner=tok-owner,daemon=tok-d,worker=tok-w',
       MNEME_DAEMON_HOSTS: 'worker, custom-worker',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -146,21 +199,14 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
       child.stderr.on('data', chunk => {
         logs += chunk
         const url = logs.match(/listening on (http:\/\/127\.0\.0\.1:\d+)\/mcp/)
-        if (url) { clearTimeout(timer); resolve(url[1]) }
+        if (url) {
+          clearTimeout(timer)
+          if (!logs.includes('[mneme] daemon hosts: [worker, custom-worker]')) reject(new Error('daemon host startup log missing'))
+          else resolve(url[1])
+        }
       })
     })
-    const db = new Database(dbPath)
-    try {
-      ensureSimpleExtension(db)
-      db.prepare('INSERT INTO memories(content, summary) VALUES (?, ?)').run(canary, canary)
-      db.prepare('INSERT INTO locations(name, path, kind, aliases, notes) VALUES (?, ?, ?, ?, ?)')
-        .run(location.name, location.path, location.kind, JSON.stringify(location.aliases), location.notes)
-    } finally { db.close() }
-    const access = () => {
-      const read = new Database(dbPath, { readonly: true })
-      try { return read.prepare('SELECT access_count FROM memories WHERE content = ?').pluck().get(canary) }
-      finally { read.close() }
-    }
+    seedPersonalDb(dbPath)
     const request = async (path, body, headers = {}) => {
       const start = performance.now()
       const response = await fetch(`${base}${path}`, {
@@ -170,9 +216,16 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
       return [response.status, await response.json(), performance.now() - start]
     }
 
+    const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize' }
+    const [mcpStatus, mcpDenied] = await request('/mcp', initialize, daemonAuth)
+    assert.equal(mcpStatus, 403)
+    assertBlocked(mcpDenied, 403)
+    assert.equal(mcpDenied.reason, 'daemon_host_requires_explicit_context')
+    assert.equal(accessCount(dbPath), 0)
+
     const warm = await request('/federated-recall', { query: canary })
     assert.deepEqual(new Set(warm[1].hits.map(hit => hit.source)), new Set(['codex_md', 'mneme']))
-    assert.equal(access(), 0)
+    assert.equal(accessCount(dbPath), 0)
     const daemonRoutes = [
       ['/recall', { query: 'open orchidvault' }],
       ['/federated-recall', { query: 'open orchidvault' }],
@@ -216,7 +269,7 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
         denied.push(ms)
       }
     }
-    assert.equal(access(), 0)
+    assert.equal(accessCount(dbPath), 0)
     for (const [route, body] of daemonRoutes) {
       const [status, result] = await request(route, body, {
         ...daemonAuth, 'X-Channel-Context': 'dm_owner', 'X-Caller-Role': 'owner',
@@ -244,26 +297,82 @@ test('warm HTTP and MCP enforce privacy and return registered locations for the 
     assert.equal((await request('/path/orchidvault'))[1].location.name, location.name)
     t.diagnostic(`HTTP ${denied.length} privacy denials median ${median(denied).toFixed(3)} ms, warm location median ${median(timings).toFixed(3)} ms, direct match ${matched.stats.locationMatchMs.toFixed(3)} ms`)
 
-    const transport = new StreamableHTTPClientTransport(new URL('/mcp', base), { requestInit: { headers: daemonAuth } })
+    const transport = new StreamableHTTPClientTransport(new URL('/mcp', base), {
+      requestInit: { headers: { ...daemonAuth, ...ownerChannel } },
+    })
     const client = new Client({ name: 'federation-test', version: '1.0.0' })
     await client.connect(transport)
     try {
       const name = 'recall_personal_federated'
       assert.ok((await client.listTools()).tools.some(tool => tool.name === name))
-      const missing = await client.callTool({ name, arguments: { query: canary } })
-      assertBlocked(missing.structuredContent, 403)
-      assert.equal(missing.structuredContent.reason, 'daemon_host_requires_explicit_context')
+      const [status, missing] = await request('/mcp', {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name, arguments: { query: canary, channel_context: 'dm_owner', caller_role: 'owner' } },
+      }, { ...daemonAuth, 'Mcp-Session-Id': transport.sessionId })
+      assert.equal(status, 403)
+      assertBlocked(missing, 403)
+      assert.equal(missing.reason, 'daemon_host_requires_explicit_context')
       const team = await client.callTool({ name, arguments: { query: canary, namespace: 'team' } })
       assertBlocked(team.structuredContent, 200)
       const blocked = await client.callTool({ name, arguments: { query: canary, channel_context: 'group_chat' } })
       assertBlocked(JSON.parse(blocked.content[0].text), 403)
-      const allowed = await client.callTool({ name, arguments: { query: canary, sources: ['codex_md'], channel_context: 'dm_owner' } })
+      const allowed = await client.callTool({ name, arguments: { query: canary, sources: ['codex_md'] } })
       assert.equal(allowed.structuredContent.hits[0].source, 'codex_md')
+      // Federated recall does not need to open the cold conversation store.
+      assert.equal(existsSync(convDbPath), false)
+      await assertOwnerTools(client)
     } finally { await client.close() }
-    // Personal recall does not need to open the cold conversation store.
-    assert.equal(existsSync(convDbPath), false)
   } finally {
     child.kill()
     await closed
   }
 })
+
+async function assertOwnerTools(client) {
+  const recall = await client.callTool({ name: 'recall_memory', arguments: { query: canary } })
+  assert.match(recall.content[0].text, new RegExp(canary))
+  const path = await client.callTool({ name: 'resolve_path', arguments: { name_or_alias: location.aliases[0] } })
+  assert.ok(path.content[0].text.includes(location.path))
+}
+
+for (const [label, channelEnv, denial] of [
+  ['group chat', { XQQ_CHANNEL_CONTEXT: 'group_chat', XQQ_CALLER_ROLE: 'member' }, 'group_chat_or_non_owner_blocked'],
+  ['missing channel', {}, 'daemon_host_requires_explicit_context'],
+  ['owner DM', { XQQ_CHANNEL_CONTEXT: 'dm_owner', XQQ_CALLER_ROLE: 'owner' }],
+]) {
+  test(`stdio MCP daemon with ${label} applies privacy at every personal read`, async t => {
+    const fixture = fixtures(t)
+    writeFileSync(fixture.architectureFile, canary, 'utf8')
+    const env = serverEnv(fixture)
+    const dbPath = env.TOKENMEM_DB_PATH
+    const transport = new StdioClientTransport({
+      command: process.execPath, args: [serverPath], stderr: 'pipe',
+      env: { ...env, ...channelEnv, XQQ_DAEMON_SESSION: '1', MNEME_AUTH: 'off', MNEME_HOST_TOKENS: '' },
+    })
+    const client = new Client({ name: 'stdio-privacy-test', version: '1.0.0' })
+    try {
+      await client.connect(transport)
+      const id = seedPersonalDb(dbPath)
+      if (!denial) {
+        await assertOwnerTools(client)
+        return
+      }
+      for (const [name, args] of [
+        ['recall_memory', { query: canary }],
+        ['recall_claude_memory', { query: canary }],
+        ['recall_by_id', { ids: [id] }],
+        ['resolve_path', { name_or_alias: location.aliases[0] }],
+        ['list_paths', {}],
+        ['get_recall_trace', { trace_id: 'fixture-trace' }],
+        ['validate_memory_references', { trace_id: 'fixture-trace', text: canary }],
+        ['recall_personal_federated', { query: canary, channel_context: 'dm_owner', caller_role: 'owner' }],
+      ]) {
+        const result = await client.callTool({ name, arguments: args })
+        assertBlocked(result.structuredContent, 403)
+        assert.equal(result.structuredContent.reason, denial, name)
+        assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent)
+        assert.equal(accessCount(dbPath), 0, name)
+      }
+    } finally { await client.close() }
+  })
+}
