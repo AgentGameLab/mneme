@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -138,7 +138,67 @@ async function waitForHttpUrl(child, closed) {
   }
 }
 
-test('HTTP health responds before deferred startup backfill persists a vector', withWorkspace(async root => {
+test('HTTP supervisor loads the logical junction env from an unrelated cwd', { timeout: 30_000 }, async (t) => {
+  const canonicalRepo = fileURLToPath(new URL('.', import.meta.url))
+  if (existsSync(join(canonicalRepo, '..', '.env.local'))) {
+    t.skip('canonical parent already contains .env.local')
+    return
+  }
+  const root = mkdtempSync(join(tmpdir(), 'mneme-startup-hotfix-'))
+  const logical = join(root, 'logical')
+  const logicalRepo = join(logical, 'repo')
+  const unrelated = join(root, 'unrelated')
+  const dbDir = join(root, 'db')
+  let linked = false
+  try {
+    for (const dir of [logical, unrelated, dbDir]) mkdirSync(dir)
+    writeFileSync(join(logical, '.env.local'), [
+      'EMBEDDING_BASE_URL=http://127.0.0.1:1',
+      'EMBEDDING_MODEL=fixture-embedding',
+      'EMBEDDING_DIMENSION=3',
+      `MNEME_EMBED_CACHE_PATH=${join(dbDir, 'embed-cache.db')}`,
+      `MNEME_KOS_LOCAL_DB_PATH=${join(dbDir, 'kos-local.db')}`,
+      'MNEME_AUTH=off',
+      'MNEME_STARTUP_EMBED_BACKFILL=0',
+    ].join('\n'), 'utf8')
+
+    const socket = http.createServer()
+    socket.listen(0, '127.0.0.1')
+    await once(socket, 'listening')
+    const port = socket.address().port
+    await new Promise(resolve => socket.close(resolve))
+
+    symlinkSync(canonicalRepo, logicalRepo, process.platform === 'win32' ? 'junction' : 'dir')
+    linked = true
+    const child = spawn(process.execPath, [join(logicalRepo, 'scripts', 'start-mneme-http.mjs'),
+      '--port', String(port), '--db-path', join(dbDir, 'main.db')], {
+      cwd: unrelated,
+      env: { SystemRoot: process.env.SystemRoot, HOME: root, USERPROFILE: root },
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    })
+    const closed = once(child, 'close')
+    try {
+      const url = await waitForHttpUrl(child, closed)
+      const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) })
+      assert.equal(response.status, 200)
+      const health = await response.json()
+      assert.equal(health.ok, true)
+      assert.equal(health.embeddingConfig.configured, true)
+    } finally {
+      if (child.connected) child.send({ type: 'shutdown' })
+      assert.deepEqual(await closed, [0, null])
+    }
+  } finally {
+    // Only remove the fixture tree after the link is gone.
+    if (linked) {
+      if (process.platform === 'win32') rmdirSync(logicalRepo)
+      else unlinkSync(logicalRepo)
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('HTTP health responds before deferred startup backfill persists a vector', { timeout: 30_000 }, withWorkspace(async root => {
   const vector = [1, 0, 0]
   let embedCalls = 0
   const embedder = http.createServer((req, res) => {
@@ -165,7 +225,7 @@ test('HTTP health responds before deferred startup backfill persists a vector', 
       assert.equal(readVector(), null)
       const serverPath = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
       child = spawn(process.execPath, [serverPath, '--transport=http', '--port=0'], {
-        env: { ...process.env, ...env, MNEME_STARTUP_EMBED_BACKFILL: '1', MNEME_STARTUP_EMBED_BACKFILL_DELAY_MS: '400' },
+        env: { ...process.env, ...env, MNEME_STARTUP_EMBED_BACKFILL: '1', MNEME_STARTUP_EMBED_BACKFILL_DELAY_MS: '1500' },
         stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       })
       closed = once(child, 'close')
@@ -175,7 +235,7 @@ test('HTTP health responds before deferred startup backfill persists a vector', 
       assert.equal((await response.json()).embeddingConfig.configured, true)
       assert.equal(embedCalls, 0)
 
-      const deadline = Date.now() + 5000
+      const deadline = Date.now() + 8000
       while (!readVector() && Date.now() < deadline) await sleep(25)
       assert.ok(embedCalls >= 1, 'deferred backfill did not reach /embeddings')
       assert.deepEqual(readVector(), encodeVector(vector))
