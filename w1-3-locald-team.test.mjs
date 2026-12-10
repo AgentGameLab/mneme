@@ -178,7 +178,7 @@ test('B — ordered delta, tombstones, species hygiene, and staleness', async t 
   assert.deepEqual((await request('/kos/recall', { query: 'researchprobe' })).result.hits, [])
   assert.equal((await request('/kos/recall', { query: 'researchprobe', includeResearch: true })).result.hits[0].species, 'research')
   assert.equal((await request('/kos/recall', { query: 'replaceprobe' })).result.hits[0].species, 'report')
-  const delta = await request('/kos/sync-delta', { cursor: 'cursor-2', nowMs: Date.now() - 1000,
+  const delta = await request('/kos/sync-delta', { cursor: 'cursor-2', nowMs: first.result.lastSyncAt,
     tombstones: [{ id: 'norm', deleted_at: Date.now() }, { card_key: 'cron-report-weekly', superseded_by: 'replacement' }] })
   assert.equal(delta.result.tombstoned, 2)
   assert.equal(delta.result.lastCursor, 'cursor-2')
@@ -228,6 +228,32 @@ test('B1 — a new revision replaces the card, its search terms and recall-key t
   await request('/kos/sync-delta', { tombstones: [{ id: 'v2', updated_at: 2500, superseded_by: 'v3' }] })
   await request('/kos/upsert', revision('v3', 'restoredtext', 3000))
   assert.deepEqual((await request('/kos/recall', { query: 'restoredtext' })).result.hits.map(hit => hit.id), ['v3'])
+})
+
+test('N1 — same-delta and stale tombstones leave the current revision searchable', async t => {
+  const { request, inspectKos } = await fixture(t)
+  await request('/kos/upsert', card('v1', 'old_revision_marker', { card_key: 'rev-card', title: 'Rev V1', updated_at: 1000 }))
+  const { result } = await request('/kos/sync-delta', {
+    upserts: [card('v2', 'new_revision_marker', { card_key: 'rev-card', title: 'Rev V2', updated_at: 2000 })],
+    tombstones: [{ id: 'v1', card_key: 'rev-card', superseded_by: 'v2', deleted_at: 2000, updated_at: 2000 }],
+  })
+  assert.deepEqual([result.upserted, result.tombstoned], [1, 0])
+  for (const tombstone of [
+    { id: 'v1', card_key: 'rev-card', deleted_at: 2000, updated_at: 2000 },
+    { card_key: 'rev-card', superseded_by: 'v2', updated_at: 2000 },
+    { card_key: 'rev-card', deleted_at: 1500, updated_at: 1500 },
+  ]) {
+    assert.equal((await request('/kos/sync-delta', { tombstones: [tombstone] })).result.tombstoned, 0)
+  }
+  assert.deepEqual(inspectKos(db => db.prepare('SELECT id, deleted_at, superseded_by FROM team_cards WHERE card_key = ?').get('rev-card')),
+    { id: 'v2', deleted_at: null, superseded_by: null })
+  assert.equal(inspectKos(db => db.prepare('SELECT COUNT(*) FROM team_cards_fts WHERE body MATCH ?').pluck().get('"old_revision_marker"')), 0)
+  // Recall ORs the shared revision and marker tokens, so probe the unique old token.
+  for (const route of ['/kos/recall', '/prompt-recall']) {
+    const { result: current } = await request(route, { query: 'new_revision_marker', namespace: 'team' })
+    assert.deepEqual(current.hits.map(hit => hit.id), ['v2'], route)
+    assert.deepEqual((await request(route, { query: 'old', namespace: 'team' })).result.hits, [], route)
+  }
 })
 
 test('B1 — frozen conflicts preserve the body and allow siblings and cursor to advance', async t => {
