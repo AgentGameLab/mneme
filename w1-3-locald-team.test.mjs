@@ -11,7 +11,7 @@ import Database from 'better-sqlite3'
 import { ensureSimpleExtension } from './index.mjs'
 import { encodeVector } from './vector-codec.mjs'
 import { assertModelMetadataCompatibility, buildEmbedCacheKey, openEmbedCache, resolveSharedEmbeddingConfig } from './lib/embed-cache.mjs'
-import { openKosLocalStore } from './lib/kos-local-store.mjs'
+import { classifySpecies, isRejectedCronKey, openKosLocalStore } from './lib/kos-local-store.mjs'
 import { federatedPersonalRecall } from './lib/personal-federation.mjs'
 import { runUnifiedPromptRecall } from './lib/prompt-recall-engine.mjs'
 
@@ -131,6 +131,10 @@ test('A — team and group requests never recall personal data', async t => {
   const daemonPersonal = (await request('/prompt-recall', { query: canary, namespace: 'personal' }, { expected: 403 })).result
   assert.equal(daemonPersonal.error, 'personal_memory_forbidden')
   assert.equal(daemonPersonal.reason, 'daemon_host_requires_explicit_context')
+  const daemonMcp = (await request('/mcp', { jsonrpc: '2.0', id: 1, method: 'initialize' }, { expected: 403 })).result
+  assert.equal(daemonMcp.reason, 'daemon_host_requires_explicit_context')
+  assert.deepEqual(daemonMcp.hits, [])
+  assert.doesNotMatch(JSON.stringify(daemonMcp), new RegExp(canary))
   const cases = [
     ['/kos/recall', { namespace: 'personal' }, {}, 200],
     ['/prompt-recall', { namespace: 'team' }, {}, 200],
@@ -195,6 +199,105 @@ test('B — ordered delta, tombstones, species hygiene, and staleness', async t 
   assert.equal(current.lastSyncAt, delta.result.lastSyncAt)
   assert.equal(current.staleBlindNotice, true)
   t.diagnostic(`B: 3 accepted, 2 cron rejected, 1 scope rejected, 2 tombstones, 0 hits on both routes in [${timings.join(', ')}] ms`)
+})
+
+test('B1 — a new revision replaces the card, its search terms and recall-key target', async t => {
+  const { request, inspectKos } = await fixture(t)
+  const revision = (id, body, updated_at) => card(id, body, { card_key: 'rule-alpha', updated_at })
+  await request('/kos/upsert', revision('v1', 'old text', 1000))
+  await request('/kos/recall-keys', { cardId: 'v1', queryKey: 'rememberalias' })
+  const { result } = await request('/kos/sync-delta', { cursor: 'c2', upserts: [
+    revision('v2', 'new text', 2000),
+    revision('v0', 'staleversion', 1500),
+    card('v2', 'foreignkey', { card_key: 'another-rule', updated_at: 3000 }),
+    card('sibling', 'siblingsignal'),
+    revision('sibling', 'foreignid', 3000),
+  ] })
+  assert.equal(result.upserted, 2)
+  assert.equal(result.frozenConflicts, 0)
+  assert.equal(result.idConflicts, 2)
+  assert.equal(inspectKos(db => db.prepare('SELECT last_cursor FROM sync_meta').pluck().get()), 'c2')
+  for (const [query, ids] of [
+    ['new text', ['v2']], ['old', []], ['staleversion', []], ['foreignkey foreignid', []],
+    ['rememberalias', ['v2']], ['siblingsignal', ['sibling']],
+  ]) {
+    const { result: recall } = await request('/kos/recall', { query })
+    assert.deepEqual(recall.hits.map(hit => hit.id), ids, query)
+  }
+  assert.equal((await request('/kos/recall-keys', { cardId: 'v2', queryKey: 'rememberalias' })).result.hitCount, 2)
+  await request('/kos/sync-delta', { tombstones: [{ id: 'v2', updated_at: 2500, superseded_by: 'v3' }] })
+  await request('/kos/upsert', revision('v3', 'restoredtext', 3000))
+  assert.deepEqual((await request('/kos/recall', { query: 'restoredtext' })).result.hits.map(hit => hit.id), ['v3'])
+})
+
+test('B1 — frozen conflicts preserve the body and allow siblings and cursor to advance', async t => {
+  const { request, inspectKos } = await fixture(t)
+  const frozen = (id, body, updated_at, extra = {}) =>
+    card(id, body, { card_key: 'frozen-rule', maturity: 'frozen', updated_at, ...extra })
+  const snapshot = () => inspectKos(db => db.prepare('SELECT id, body, body_sha256 FROM team_cards WHERE card_key = ?').get('frozen-rule'))
+  await request('/kos/upsert', frozen('f1', 'immutable law', 1000))
+  const before = snapshot()
+  const { result } = await request('/kos/sync-delta', { cursor: 'c3', upserts: [
+    frozen('f1', 'mutated law', 2000),
+    frozen('f2', 'revised law', 2000),
+    frozen('f1', 'immutable law', 2000, { body_sha256: '0'.repeat(64) }),
+    frozen('stale', 'stale law', 500),
+    card('frozen-sibling', 'validsibling'),
+  ] })
+  assert.equal(result.frozenConflicts, 3)
+  assert.equal(result.upserted, 1)
+  assert.equal(inspectKos(db => db.prepare('SELECT last_cursor FROM sync_meta').pluck().get()), 'c3')
+  assert.deepEqual(snapshot(), before)
+  for (const [query, ids] of [
+    ['immutable', ['f1']], ['mutated revised stale', []], ['validsibling', ['frozen-sibling']],
+  ]) {
+    const { result: recall } = await request('/kos/recall', { query })
+    assert.deepEqual(recall.hits.map(hit => hit.id), ids, query)
+  }
+  assert.throws(() => inspectKos(db => db.prepare('UPDATE team_cards SET body = ? WHERE id = ?').run('raw rewrite', 'f1')),
+    /Frozen team card body is immutable/)
+})
+
+test('B2 — W1-1 species parity and recall lanes', async t => {
+  const { request } = await fixture(t)
+  const cases = [
+    ['telemetry', { card_key: 'cron-run-123' }],
+    ['telemetry', { card_key: 'cron-digest-2026' }],
+    ['telemetry', { species: 'telemetry' }],
+    ['telemetry', { species: 'report', metadata: { kos_slug: ' ./folder\\CrOn-RuN-42.MD ' } }],
+    ['telemetry', { metadata: { species: 'telemetry' } }],
+    ['report', { card_key: 'cron-report-weekly', tags: ['research-lane'] }],
+    ['report', { species: 'report', source_file: 'research/by-owner/sample.md' }],
+    ['research', { card_key: 'steam-decompose', kos_file: 'steam-decompose.md' }],
+    ['research', { slug: 'decompose-init' }],
+    ['research', { kos_slug: 'foo-decompose-bar' }],
+    ['research', { name: 'steam-l0-top100' }],
+    ['research', { source_file: 'research/by-owner/ameng/notes.md' }],
+    ['research', { tags: ['owner-workspace'] }],
+    ['research', { tags: ['research-lane'] }],
+    ['research', { card_key: 'steam-decompose', species: 'knowledge' }],
+    ['research', { metadata: { kos_file: ' ././Research\\notes.MD ' }, species: 'normative' }],
+    ['research', { metadata: { species: 'research' } }],
+    ['normative', { species: 'knowledge' }],
+  ]
+  assert.equal(classifySpecies({ scope: 'research' }), 'research')
+  assert.equal(isRejectedCronKey(' ./path\\cron-digest-2026.md '), true)
+  assert.equal(isRejectedCronKey('cron-report-weekly'), false)
+  for (const [index, [species, fields]] of cases.entries()) {
+    const query = `parityprobe${index}`
+    const input = card(`parity-${index}`, query, fields)
+    assert.equal(classifySpecies(input), species, query)
+    assert.equal(isRejectedCronKey(input), species === 'telemetry', query)
+    const { result } = await request('/kos/upsert', input)
+    assert.equal(result.rejectedCron, Number(species === 'telemetry'), query)
+    for (const route of ['/kos/recall', '/prompt-recall']) {
+      for (const includeResearch of [undefined, true]) {
+        const { result: recall } = await request(route, { query, namespace: 'team', includeResearch })
+        const expected = species === 'telemetry' || (species === 'research' && !includeResearch) ? [] : [species]
+        assert.deepEqual(recall.hits.map(hit => hit.species), expected, `${route} ${query}`)
+      }
+    }
+  }
 })
 
 test('C — persistent tuple isolation, missing settings, and boot drift', async t => {
@@ -321,7 +424,7 @@ test('E — frozen card sidecar and constant-time health', async t => {
   const snapshot = () => inspectKos(db => db.prepare("SELECT body, body_sha256 FROM team_cards WHERE id='frozen'").get())
   const before = snapshot()
   assert.ok(!before.body.includes(key))
-  await request('/kos/upsert', card('frozen', 'attempted rewrite'), { expected: 400 })
+  assert.equal((await request('/kos/upsert', card('frozen', 'attempted rewrite'))).result.frozenConflicts, 1)
   assert.equal((await request('/kos/recall', { query: key })).result.hits[0].id, 'lexical')
   for (const count of [1, 2]) {
     assert.equal((await request('/kos/recall-keys', { cardId: 'frozen', queryKey: key })).result.hitCount, count)
