@@ -340,23 +340,47 @@ for (const [label, channelEnv, denial] of [
   ['missing channel', {}, 'daemon_host_requires_explicit_context'],
   ['owner DM', { XQQ_CHANNEL_CONTEXT: 'dm_owner', XQQ_CALLER_ROLE: 'owner' }],
 ]) {
-  test(`stdio MCP daemon with ${label} applies privacy at every personal read`, async t => {
+  test(`stdio MCP daemon with ${label} enforces personal tool privacy`, async t => {
     const fixture = fixtures(t)
     writeFileSync(fixture.architectureFile, canary, 'utf8')
     const env = serverEnv(fixture)
     const dbPath = env.TOKENMEM_DB_PATH
     const transport = new StdioClientTransport({
       command: process.execPath, args: [serverPath], stderr: 'pipe',
-      env: { ...env, ...channelEnv, XQQ_DAEMON_SESSION: '1', MNEME_AUTH: 'off', MNEME_HOST_TOKENS: '' },
+      env: {
+        ...env, ...channelEnv, XQQ_DAEMON_SESSION: '1', MNEME_AUTH: 'off', MNEME_HOST_TOKENS: '',
+        MNEME_PRIMARY_HOST: 'cc', MNEME_QUARANTINE_HOSTS: '',
+      },
     })
     const client = new Client({ name: 'stdio-privacy-test', version: '1.0.0' })
+    const callTool = (name, args) => client.callTool({ name, arguments: args })
+    let db
     try {
       await client.connect(transport)
       const id = seedPersonalDb(dbPath)
+      db = new Database(dbPath)
+      const { lastInsertRowid: qid } = db.prepare('INSERT INTO memories_quarantine(content, source_host) VALUES (?, ?)')
+        .run(canary, 'fixture-worker')
+      const newMemory = { content: 'A fixture memory written through MCP.' }
       if (!denial) {
         await assertOwnerTools(client)
+        assert.match((await callTool('store_memory', newMemory)).content[0].text, /^Stored memory /)
+        assert.equal(db.prepare('SELECT count(*) FROM memories WHERE content = ?').pluck().get(newMemory.content), 1)
+        assert.match((await callTool('review_quarantine', {})).content[0].text, new RegExp(`qid:${qid}[^\\n]*\\n${canary}`))
+        const newLocation = { name: 'fixture', path: 'https://fixture.invalid', kind: 'url' }
+        const pathByName = db.prepare('SELECT path FROM locations WHERE name = ?').pluck()
+        assert.match((await callTool('set_path', newLocation)).content[0].text, /^created fixture /)
+        assert.equal(pathByName.get(newLocation.name), newLocation.path)
+        assert.equal((await callTool('delete_path', { name: newLocation.name })).content[0].text, 'removed fixture')
+        assert.equal(pathByName.get(newLocation.name), undefined)
         return
       }
+      const snapshot = () => [
+        db.prepare('SELECT * FROM memories ORDER BY rowid').all(),
+        db.prepare('SELECT * FROM memories_quarantine ORDER BY qid').all(),
+        db.prepare('SELECT * FROM locations ORDER BY name').all(),
+      ]
+      const before = snapshot()
       for (const [name, args] of [
         ['recall_memory', { query: canary }],
         ['recall_claude_memory', { query: canary }],
@@ -366,13 +390,22 @@ for (const [label, channelEnv, denial] of [
         ['get_recall_trace', { trace_id: 'fixture-trace' }],
         ['validate_memory_references', { trace_id: 'fixture-trace', text: canary }],
         ['recall_personal_federated', { query: canary, channel_context: 'dm_owner', caller_role: 'owner' }],
+        ['store_memory', { ...newMemory, supersedes: [String(id)] }],
+        ['review_quarantine', {}],
+        ['resolve_quarantine', { qid, action: 'approve' }],
+        ['set_path', { ...location, path: 'https://replacement.invalid', force: true }],
+        ['delete_path', { name: location.name }],
       ]) {
-        const result = await client.callTool({ name, arguments: args })
+        const result = await callTool(name, args)
         assertBlocked(result.structuredContent, 403)
         assert.equal(result.structuredContent.reason, denial, name)
         assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent)
-        assert.equal(accessCount(dbPath), 0, name)
+        assert.doesNotMatch(JSON.stringify(result), new RegExp(canary), name)
+        assert.deepEqual(snapshot(), before, name)
       }
-    } finally { await client.close() }
+    } finally {
+      db?.close()
+      await client.close()
+    }
   })
 }

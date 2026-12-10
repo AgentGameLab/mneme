@@ -326,6 +326,8 @@ function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
       is_pinned: z.boolean().optional().describe('Mark as pinned: recall floor / high-signal reference. Hard-capped at 30 memories globally. Same quota-drop semantics as is_anchor. Use for the handful of memories you always want surfaced — importance 1-10 alone is a weak prior and inflates.'),
     },
     async ({ content, summary, importance = 6, memory_type = 'long_term', memory_level = 'semi_abstract', category = 'general', tags = [], supersedes, event_time, is_anchor, is_pinned }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const out = {}
 
       // Close-tag leak: sibling fields parsed into content/summary as raw XML
@@ -472,6 +474,8 @@ function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
       limit: z.number().optional().default(5).describe('Max entries (full content is shown for review quality — keep small), default 5'),
     },
     async ({ status = 'pending', limit = 5 }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const isPrimary = hostId === PRIMARY_HOST
       const rows = listQuarantine({ status, host: isPrimary ? undefined : hostId, limit })
       if (rows.length === 0) {
@@ -510,6 +514,8 @@ function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
         note: z.string().optional().describe('Review note. REQUIRED for reject (the reason feeds rejection-rate stats); optional for approve'),
       },
       async ({ qid, action, note }) => {
+        const policy = checkPersonalToolPolicy()
+        if (!policy.allowed) return blockedToolResponse(policy)
         if (action === 'reject' && !note?.trim()) {
           return { content: [{ type: 'text', text: '❌ reject requires a note — 驳回原因进信任统计，不能空着' }] }
         }
@@ -586,6 +592,8 @@ function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
       force: z.boolean().optional().describe('Overwrite an existing entry even if its path changed'),
     },
     async ({ name, path, kind = 'dir', aliases, notes, force }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       try {
         const res = setLocation({ name, path, kind, aliases, notes, force })
         const al = res.aliases.length ? ` · aliases: ${res.aliases.join(', ')}` : ''
@@ -628,6 +636,8 @@ function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
       name: z.string().describe('Primary name to remove (aliases follow the row and are removed with it)'),
     },
     async ({ name }) => {
+      const policy = checkPersonalToolPolicy()
+      if (!policy.allowed) return blockedToolResponse(policy)
       const removed = deleteLocation(name)
       return { content: [{ type: 'text', text: removed ? `removed ${name}` : `no location named "${name}"` }] }
     }
