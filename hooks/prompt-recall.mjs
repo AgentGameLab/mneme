@@ -21,6 +21,7 @@
 //     }
 //   }
 //
+// Repeatable --skip-prefix=TEXT excludes matching prompts before any lookup.
 // Configuration (all optional — sensible defaults):
 //   MNEME_DB_PATH          alias for TOKENMEM_DB_PATH; where mneme's engram.db lives
 //   MNEME_INDEX_PATH       override for index.mjs (default: ../index.mjs)
@@ -40,8 +41,8 @@
 //     silently — never breaks the user prompt.
 //   - Session-scoped dedup: same rowid never re-injected within a session.
 
-import { spawnSync } from 'node:child_process'
-import { cliDeadlineMs, recallOverHttp } from './recall-http.mjs'
+import { spawn } from 'node:child_process'
+import { cliDeadlineMs, recallOverHttp, settleDisplay } from './recall-http.mjs'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -124,7 +125,7 @@ function loadInjected(sessionId) {
     const p = stateFilePath(sessionId)
     if (!existsSync(p)) return new Set()
     const data = JSON.parse(readFileSync(p, 'utf-8'))
-    return new Set(Array.isArray(data.ids) ? data.ids : [])
+    return new Set(Array.isArray(data.ids) ? data.ids.map(normalizeId) : [])
   } catch { return new Set() }
 }
 
@@ -153,6 +154,10 @@ function passThroughDbEnv() {
   return env
 }
 
+function normalizeId(id) {
+  return typeof id === 'string' && /^\d+$/.test(id) && Number.isSafeInteger(Number(id)) ? Number(id) : id
+}
+
 async function runRecall(query, sessionId) {
   const viaHttp = await recallOverHttp(CFG, HOME, {
     query: query,
@@ -166,6 +171,7 @@ async function runRecall(query, sessionId) {
     // embeddings the server returns plain FTS rows in the same round trip.
     // (Servers older than 2.11.1 ignore the field and behave as before.)
     prefer_vec: true,
+    request_receipt: true,
     source: 'mneme-prompt-recall',
     session_id: sessionId,
     // Tell the server how long we will actually wait, so a slow embedding
@@ -175,7 +181,10 @@ async function runRecall(query, sessionId) {
     // so the embedding gets httpTimeoutMs − 250 — 1250 ms at the default.
     deadline_ms: Math.max(300, CFG.httpTimeoutMs - 100),
   }, { headers: privacyHeaders })
-  if (viaHttp) return viaHttp
+  if (viaHttp) return {
+    ...viaHttp,
+    settle: ids => settleDisplay(CFG, viaHttp.receipt_token, ids, privacyHeaders),
+  }
 
   const args = [
     CFG.indexPath,
@@ -187,21 +196,33 @@ async function runRecall(query, sessionId) {
     '--source', 'mneme-prompt-recall',
     '--deadline-ms', String(cliDeadlineMs),
     '--prefer-vec',
+    '--prompt-receipt',
     '--session-id', sessionId,
   ]
-  const r = spawnSync(process.execPath, args, {
-    encoding: 'utf-8',
-    timeout: CFG.httpUrl ? Math.min(CFG.timeoutMs, 750) : CFG.timeoutMs,
-    env: passThroughDbEnv(),
+  return new Promise(done => {
+    const child = spawn(process.execPath, args, {
+      env: passThroughDbEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+      timeout: CFG.httpUrl ? Math.min(CFG.timeoutMs, 750) : CFG.timeoutMs,
+    })
+    let output = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => output += chunk)
+    child.once('error', () => done(null))
+    child.once('message', response => {
+      if (!Array.isArray(response?.hits)) return done(null)
+      done({ ...response, settle: ids => { if (child.connected) child.send(ids, () => {}) } })
+    })
+    child.once('close', code => {
+      // Older CLI versions emit JSON to stdout and already counted their hits.
+      if (code === 0) {
+        for (const line of output.split('\n')) {
+          if (!line.startsWith('{')) continue
+          try { return done(JSON.parse(line)) } catch {}
+        }
+      }
+      done(null)
+    })
   })
-  if (r.status !== 0 || r.error) return null
-  const lines = (r.stdout || '').split('\n').filter(Boolean)
-  for (const line of lines) {
-    if (line.startsWith('{')) {
-      try { return JSON.parse(line) } catch {}
-    }
-  }
-  return null
 }
 
 function formatHit(h) {
@@ -212,26 +233,31 @@ function formatHit(h) {
   return `[id:${h.id} ★${h.importance} ${h.memory_level || 'semi_abstract'}]${tags}${sum}\n  ${body}${trailer}`
 }
 
-// ── main ─────────────────────────────────────────────────
-let input = ''
-process.stdin.setEncoding('utf-8')
-process.stdin.on('data', d => input += d)
-process.stdin.on('end', async () => {
-  let payload = {}
-  try { payload = JSON.parse(input || '{}') } catch { process.exit(0) }
-
+async function main(payload) {
   const sessionId = payload.session_id || payload.sessionId || 'unknown'
   const prompt = userPromptText(payload.prompt || '')
 
-  if (!shouldTriggerPromptRecall(prompt)) process.exit(0)
+  for (const arg of process.argv.slice(2)) {
+    if (!arg.startsWith('--skip-prefix=')) continue
+    const prefix = arg.slice('--skip-prefix='.length)
+    if (prefix && prompt.startsWith(prefix)) return
+  }
+  if (!shouldTriggerPromptRecall(prompt)) return
 
   const query = prompt.slice(0, 500)
   const recalled = await runRecall(query, sessionId)
-  if (!recalled || !Array.isArray(recalled.hits)) process.exit(0)
+  if (!Array.isArray(recalled?.hits)) return
 
   const hits = selectPromptRecallHits(query, recalled.hits, CFG.maxVecDistance)
   const injected = loadInjected(sessionId)
-  const top = hits.filter(h => !injected.has(h.id)).slice(0, 3)
+  const top = []
+  for (const hit of hits) {
+    const id = normalizeId(hit.id)
+    if (id == null || injected.has(id)) continue
+    injected.add(id)
+    top.push({ ...hit, id })
+    if (top.length === 3) break
+  }
   const sections = []
   if (top.length) sections.push(
     `🧠 [mneme recall] Your prompt overlaps with ${top.length} stored memories (importance ≥ ${CFG.minImportance}). ` +
@@ -247,24 +273,24 @@ process.stdin.on('end', async () => {
     locations.push(`- ${row.name}: ${row.path}`)
   }
   if (locations.length) sections.push(`📍 [mneme locations]\n${locations.join('\n')}`)
-  if (!sections.length) process.exit(0)
-
-  for (const h of top) injected.add(h.id)
-  saveInjected(sessionId, injected)
-
-  process.stdout.write(JSON.stringify({
+  if (!sections.length) return recalled.settle?.([])
+  process.stdout.once('error', () => {})
+  const sent = await new Promise(done => process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
       additionalContext: sections.join('\n\n'),
     },
-  }))
-  process.exit(0)
-})
+  }), err => done(!err)))
+  if (!sent) return recalled.settle?.([])
+  saveInjected(sessionId, injected)
+  await recalled.settle?.(top.map(h => h.id))
+}
 
-// Safety net AND event-loop lifeline. Deliberately NOT unref()d: the stdin
-// handler is async, so after the first await the synchronous frame returns and
-// stdin is already closed. With nothing else referencing the loop Node exits 0
-// before fetch can even open its socket — the hook goes silent and no recall
-// happens at all. A ref()d timer keeps the loop alive; every completion path
-// calls process.exit(0) explicitly, so this deadline is never actually waited on.
-setTimeout(() => process.exit(0), CFG.timeoutMs + 200)
+const timer = setTimeout(() => process.exit(0), CFG.timeoutMs + 200)
+let input = ''
+process.stdin.setEncoding('utf-8')
+process.stdin.on('data', d => input += d)
+process.stdin.on('end', async () => {
+  try { await main(JSON.parse(input || '{}')) } catch { /* best effort */ }
+  finally { clearTimeout(timer) }
+})

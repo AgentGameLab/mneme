@@ -1,5 +1,6 @@
 # Database files (personal data) — DO NOT relax these patterns
 *.db
+*.aliases.local.json
 *.db-shm
 *.db-wal
 *.db.backup-shm
