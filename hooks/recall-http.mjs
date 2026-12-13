@@ -59,17 +59,42 @@ function warnFallback({ stateDir, httpUrl }, home, body, err, reason = 'http_fal
   }
 }
 
+function jsonHeaders(requestHeaders, data) {
+  const headers = { ...requestHeaders, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }
+  if (process.env.MNEME_HOST_TOKEN) headers.Authorization = `Bearer ${process.env.MNEME_HOST_TOKEN}`
+  return headers
+}
+
+// Best effort and same origin. A timeout might mean the server has already
+// recorded the display. Never retry or settle against a different database.
+export async function settleDisplay(cfg, token, ids, requestHeaders) {
+  if (!cfg.httpUrl || typeof token !== 'string' || !token) return
+  try {
+    const url = new URL(cfg.httpUrl)
+    url.pathname = url.pathname.replace(/\/+$/, '') + '/settle'
+    const request = url.protocol === 'https:' ? httpsRequest : httpRequest
+    const data = JSON.stringify({ receipt_token: token, injected_ids: ids })
+    const headers = jsonHeaders(requestHeaders, data)
+    await new Promise(done => {
+      const req = request(url, { method: 'POST', headers, signal: AbortSignal.timeout(400) }, response => {
+        response.resume()
+        response.once('close', done)
+      })
+      req.once('error', done)
+      req.end(data)
+    })
+  } catch {}
+}
+
 export async function recallOverHttp(cfg, home, body, { headers: requestHeaders } = {}) {
   if (!cfg.httpUrl) return null
   const signal = AbortSignal.timeout(Math.min(cfg.httpTimeoutMs, 2 ** 31 - 1))
-  const headers = { ...requestHeaders, 'Content-Type': 'application/json' }
-  if (process.env.MNEME_HOST_TOKEN) headers.Authorization = `Bearer ${process.env.MNEME_HOST_TOKEN}`
   let failure
   try {
     const url = new URL(cfg.httpUrl)
     const request = url.protocol === 'https:' ? httpsRequest : httpRequest
     const data = JSON.stringify(body)
-    headers['Content-Length'] = Buffer.byteLength(data)
+    const headers = jsonHeaders(requestHeaders, data)
     const reply = await new Promise((resolveReply, reject) => {
       const req = request(url, { method: 'POST', headers, signal }, response => {
         // Authentication and privacy denials must survive the CLI fallback.

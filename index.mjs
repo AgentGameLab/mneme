@@ -29,7 +29,7 @@ import { resolveSharedEmbeddingConfig } from './lib/embed-cache.mjs'
 import { expandRecallQuery } from './query-rewrite.mjs'
 import { checkSupersedeShrink } from './high-signal-tokens.mjs'
 import { HOST_LABEL_RE } from './auth.mjs'
-import { normalizedFtsScore } from './recall-scoring.mjs'
+import { lexicalEvidence, normalizedFtsScore } from './recall-scoring.mjs'
 import { encodeVector, decodeVector } from './vector-codec.mjs'
 import {
   MAX_RECALL_CANDIDATES,
@@ -996,6 +996,26 @@ function _parseEventTime(v) {
 // Extraction lives in high-signal-tokens.mjs so memory-health.mjs audits history
 // with the exact same definition this gate applies at write time.
 
+// Keep only id pairs while a prompt hook applies its relevance and session
+// filters. A retired or replaced row must not transfer credit to a new row.
+function displayReceipt(rows) {
+  const eligible = new Map(rows.map(row => [row.rowid, row.id]))
+  let used = false
+  return ids => {
+    if (used || !Array.isArray(ids) || ids.length > eligible.size || new Set(ids).size !== ids.length ||
+        !ids.every(id => Number.isSafeInteger(id) && eligible.has(id))) return false
+    used = true
+    if (!ids.length) return true
+    const db = getMemoryWriteDb()
+    const now = Date.now()
+    const bump = db.prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1
+      WHERE rowid = ? AND id = ? AND deleted_at IS NULL AND superseded_by IS NULL
+        AND (expires_at IS NULL OR expires_at > ?)`)
+    db.transaction(() => { for (const id of ids) bump.run(now, id, eligible.get(id), now) })()
+    return true
+  }
+}
+
 /**
  * Filtered hybrid recall, shared by the `--recall` CLI and the HTTP /recall
  * endpoint so the two cannot drift apart. Callers that spawn a process per
@@ -1012,6 +1032,7 @@ function _parseEventTime(v) {
  *   otherwise return the unfiltered rows (no embeddings / degraded to FTS)
  * @param {string} [o.source] recall telemetry label
  * @param {string} [o.sessionId] caller session
+ * @param {Function} [o.onDisplayReceipt] opt in to counting only a confirmed subset of the hits
  * @param {number} [o.deadlineMs] the caller's remaining budget in ms; bounds the
  *   embedding wait so the call degrades to FTS inside it (see recallMemoriesHybrid)
  * @returns {Promise<Object>} { hits, count, requested_limit, effective_limit, candidate_limit, capped, trace_id }
@@ -1029,6 +1050,7 @@ export async function recallForClients(o = {}) {
 
   const options = {
     query,
+    categories: o.category ? [o.category] : undefined,
     ...(Object.hasOwn(o, 'queryEmbedding') ? { queryEmbedding: o.queryEmbedding } : {}),
     limit: candidatePoolSize,
     _source: o.source || 'unknown',
@@ -1075,16 +1097,16 @@ export async function recallForClients(o = {}) {
   memories = memories.slice(0, limit)
 
   if (!options._readOnly && memories.length > 0) {
-    try {
-      const now = Date.now()
-      const stmt = getMemoryWriteDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
-      const tx = getDb().transaction((rows) => { for (const m of rows) stmt.run(now, m.rowid) })
-      tx(memories)
-    } catch {}
+    const receipt = displayReceipt(memories)
+    if (typeof o.onDisplayReceipt === 'function') o.onDisplayReceipt(receipt)
+    else {
+      try { receipt(memories.map(m => m.rowid)) } catch {}
+    }
   }
 
   const hits = memories.map(m => ({
     id: m.rowid,
+    category: m.category,
     content: m.content,
     summary: m.summary || null,
     importance: m.importance,
@@ -1093,6 +1115,7 @@ export async function recallForClients(o = {}) {
     tags: Array.isArray(m.tags) ? m.tags : [],
     score: typeof m.score === 'number' ? m.score : null,
     created_at: m.created_at,
+    event_time: m.event_time ?? null,
     ...(options._readOnly ? { updated_at: m.updated_at } : {}),
     recall_sources: Array.isArray(m.recall_sources) ? m.recall_sources : [],
     vec_distance: typeof m.vec_distance === 'number' ? m.vec_distance : null,
@@ -1792,11 +1815,115 @@ export async function embedMissingVectors(limit = 200) {
 const TEMPORAL_HYSTERESIS_MIN_HITS = 3
 const TEMPORAL_FALLBACK_BOOST = 1
 
+function calendarDay(ms) {
+  const d = new Date(ms)
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())
+}
+
 function isInTemporalWindow(row, temporalWindow) {
   if (!temporalWindow) return false
-  const createdAt = Number(row.created_at)
-  return Number.isFinite(createdAt) &&
-    createdAt >= temporalWindow.from && createdAt <= temporalWindow.to
+  const happened = Number(row.event_time ?? row.created_at)
+  return Number.isFinite(happened) &&
+    happened >= temporalWindow.from && happened <= temporalWindow.to
+}
+
+// Fallback fills spare slots. It must never evict a rare in-window hit.
+function fillTemporalWindow(matches, fallback, limit) {
+  const keep = new Set(matches.map(m => m.rowid))
+  return matches.concat(fallback.filter(m => !keep.has(m.rowid))).slice(0, limit)
+}
+
+// All recall legs must apply the same constraints before truncating a pool.
+// The memory alias "m" is shared by FTS, KNN, entity, and explicit lookups.
+function recallScope({ types, categories, minImportance }, window) {
+  const where = ['m.deleted_at IS NULL', 'm.superseded_by IS NULL']
+  where.push('(m.expires_at IS NULL OR m.expires_at > ?)')
+  const params = [Date.now()]
+  for (const [column, values] of [['memory_type', types], ['category', categories]]) {
+    if (!values?.length) continue
+    where.push(`m.${column} IN (${values.map(() => '?').join(',')})`)
+    params.push(...values)
+  }
+  if (minImportance) {
+    where.push('m.importance >= ?')
+    params.push(minImportance)
+  }
+  if (window) {
+    where.push('COALESCE(m.event_time, m.created_at) BETWEEN ? AND ?')
+    params.push(window.from, window.to)
+  }
+  return { sql: where.join(' AND '), params }
+}
+
+function canSurfaceRandom(opts, temporalWindow) {
+  // A targeted lookup must be able to say "nothing found".
+  return !temporalWindow && !opts.categories?.length && !opts.types?.length &&
+    !opts.tags?.length && !opts._explicitRecall
+}
+
+function reserveEvidence(db, result, opts, window, trace) {
+  // Deliberate MCP reads only. Do not expand an automatic prompt, a temporal
+  // search or a one-result budget. Never replace the user's original top hit.
+  if (opts._readOnly || !opts._explicitRecall || opts._candidatePool || !opts.query || result.length < 2 ||
+      window || opts.tags?.length || process.env.MNEME_EVIDENCE_SLOT === '0') return
+  try {
+    const scope = recallScope(opts)
+    const rowid = lexicalEvidence(db, opts.query, scope)
+    if (!rowid || result.some(m => m.rowid === rowid)) return
+    const row = db.prepare(`SELECT m.rowid,m.* FROM memories m WHERE m.rowid = ? AND ${scope.sql}`)
+      .get(rowid, ...scope.params)
+    if (!row) return
+    result.pop()
+    result.splice(1, 0, { ...row, tags: safeJsonParse(row.tags, []), metadata: safeJsonParse(row.metadata, {}),
+      recall_sources: ['literal'] })
+    traceRecallStep(trace, 'recall.literal', { inserted: 1 })
+  } catch (error) {
+    // This optional lane must not take down ordinary recall on a minimal SQLite build.
+    traceRecallStep(trace, 'recall.literal', { inserted: 0, unavailable: true })
+  }
+}
+
+// A private sidecar belongs to one DB. Only deliberate MCP lookups can use it.
+// Match the whole name before any embedding call. No broad substring triggers,
+// no private titles in source, no record bodies or prior versions in the map.
+function namedRecall(db, query, options, trace) {
+  const path = db.name + '.aliases.local.json'
+  if (!query || !existsSync(path)) return null
+  const key = s => String(s).normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ')
+  const input = key(query)
+  let targets
+  try {
+    const aliases = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
+    targets = Object.entries(aliases).find(([label]) => key(label) === input)?.[1]
+  } catch {
+    log('Named recall config unreadable, skipping alias resolution')
+    return null
+  }
+  if (targets === undefined) return null
+  const scope = recallScope(options)
+  const find = db.prepare('SELECT rowid, superseded_by FROM memories WHERE id = ?')
+  const next = db.prepare('SELECT rowid, superseded_by FROM memories WHERE rowid = ?')
+  const live = db.prepare(`SELECT m.rowid, m.* FROM memories m WHERE m.rowid = ? AND ${scope.sql}`)
+  const matches = new Map()
+  for (const target of (Array.isArray(targets) ? targets : []).slice(0, MAX_RECALL_RESULTS)) {
+    if (typeof target !== 'string' || !target) continue
+    let row = find.get(target)
+    // The old row may already have been soft-deleted after supersede. Only a
+    // live terminal successor may surface. Broken links and cycles fail closed.
+    const seen = new Set()
+    while (row && row.superseded_by != null && !seen.has(row.rowid) && seen.size < 32) {
+      seen.add(row.rowid)
+      row = next.get(row.superseded_by)
+    }
+    if (!row || row.superseded_by != null) continue
+    const m = live.get(row.rowid, ...scope.params)
+    if (m) matches.set(m.rowid, { ...m, tags: safeJsonParse(m.tags, []), metadata: safeJsonParse(m.metadata, {}) })
+    if (matches.size >= trace.effectiveLimit) break
+  }
+  const rows = [...matches.values()]
+  trace.mode = 'named'
+  traceRecallStep(trace, 'recall.named', { kept: rows.length })
+  return rows
 }
 
 function attachRecallTrace(rows, trace) {
@@ -1927,7 +2054,7 @@ export function validateMemoryReferences(text, traceId) {
  */
 export function recallMemories(opts = {}) {
   const db = opts._db || getMemoryWriteDb()
-  const { query: queryText, types, categories, tags, minImportance, limit: requestedLimit = 10 } = opts
+  const { query: queryText, tags, limit: requestedLimit = 10 } = opts
   const parsedPoolLimit = Number.parseInt(requestedLimit, 10)
   const budget = opts._candidatePool
     ? {
@@ -1977,25 +2104,8 @@ export function recallMemories(opts = {}) {
     const ftsQueryParam = sanitizeFtsText(rewrittenQuery.text)
 
     const recallQueryCandidates = (candidateWindow) => {
-      const structuredConditions = ['m.deleted_at IS NULL', 'm.superseded_by IS NULL']
-      const structuredParams = []
+      const { sql: scope, params: structuredParams } = recallScope(opts, candidateWindow)
       let retrievalPath = 'none'
-      if (types?.length) {
-        structuredConditions.push(`m.memory_type IN (${types.map(() => '?').join(',')})`)
-        structuredParams.push(...types)
-      }
-      if (categories?.length) {
-        structuredConditions.push(`m.category IN (${categories.map(() => '?').join(',')})`)
-        structuredParams.push(...categories)
-      }
-      if (minImportance) {
-        structuredConditions.push('m.importance >= ?')
-        structuredParams.push(minImportance)
-      }
-      if (candidateWindow) {
-        structuredConditions.push('m.created_at BETWEEN ? AND ?')
-        structuredParams.push(candidateWindow.from, candidateWindow.to)
-      }
 
       let candidateRows
       // Try FTS search
@@ -2016,7 +2126,7 @@ export function recallMemories(opts = {}) {
               FROM memories m
               JOIN memories_fts mf ON mf.rowid = m.rowid
               WHERE memories_fts MATCH ?
-                AND ${structuredConditions.join(' AND ')}
+                AND ${scope}
               ORDER BY mf.rank
               LIMIT ?
             `
@@ -2039,7 +2149,7 @@ export function recallMemories(opts = {}) {
         const sql = `
           SELECT m.rowid AS rowid, m.*, 0 AS fts_rank
           FROM memories m
-          WHERE ${structuredConditions.join(' AND ')}
+          WHERE ${scope}
             ${likeConditions.length ? `AND (${likeConditions.join(' OR ')})` : ''}
           ORDER BY m.importance DESC, m.created_at DESC
           LIMIT ?
@@ -2061,28 +2171,14 @@ export function recallMemories(opts = {}) {
     rows = recallQueryCandidates(temporalWindow)
     if (temporalWindow && rows.length < TEMPORAL_HYSTERESIS_MIN_HITS) {
       temporalFallback = true
-      rows = recallQueryCandidates(null)
+      rows = fillTemporalWindow(rows, recallQueryCandidates(null), candidateLimit)
     }
   } else {
     // No query text: sort by importance + time
-    const conditions = ['deleted_at IS NULL', 'superseded_by IS NULL']
-    const params = []
-    if (types?.length) {
-      conditions.push(`memory_type IN (${types.map(() => '?').join(',')})`)
-      params.push(...types)
-    }
-    if (categories?.length) {
-      conditions.push(`category IN (${categories.map(() => '?').join(',')})`)
-      params.push(...categories)
-    }
-    if (minImportance) {
-      conditions.push('importance >= ?')
-      params.push(minImportance)
-    }
-
+    const { sql: scope, params } = recallScope(opts)
     const sql = `
-      SELECT rowid, *, 0 AS fts_rank FROM memories
-      WHERE ${conditions.join(' AND ')}
+      SELECT rowid, *, 0 AS fts_rank FROM memories m
+      WHERE ${scope}
       ORDER BY importance DESC, created_at DESC
       LIMIT ?
     `
@@ -2161,11 +2257,12 @@ export function recallMemories(opts = {}) {
   // Sort by score descending, take top N
   filtered.sort((a, b) => b.score - a.score)
   let result = filtered.slice(0, limit)
+  reserveEvidence(db, result, opts, temporalWindow, trace)
 
   // migration 003: surfaced_random — when result < limit, 25% chance of pulling
   // 1-3 records from the cold pool (30d untouched AND decay >= 0.3 — see selectColdPoolCandidates)
   // Skipped when called internally by recallMemoriesHybrid (avoid double-surfacing)
-  if (!opts._readOnly && !opts._internal && queryText && result.length < limit) {
+  if (!opts._readOnly && !opts._internal && queryText && result.length < limit && canSurfaceRandom(opts, temporalWindow)) {
     const surfaced = surfaceRandomMemories(db, result.map(r => r.rowid), limit - result.length, now)
     if (surfaced.length > 0) result = result.concat(surfaced)
   }
@@ -2243,7 +2340,7 @@ function getEntityList(db) {
   return _entityCache
 }
 
-function findEntityMatchedMemories(db, queryText, limit) {
+function findEntityMatchedMemories(db, queryText, limit, opts, window) {
   const qNorm = normalizeEntityName(queryText)
   if (qNorm.length < 2) return []
   const ents = getEntityList(db)
@@ -2255,14 +2352,15 @@ function findEntityMatchedMemories(db, queryText, limit) {
   }
   if (!matchedIds.length) return []
   const ph = matchedIds.map(() => '?').join(',')
+  const { sql, params } = recallScope(opts, window)
   const rows = db.prepare(`
     SELECT m.rowid AS rowid, m.*, COUNT(DISTINCT me.entity_id) AS ent_hits
     FROM mentions me JOIN memories m ON m.rowid = me.memory_rowid
-    WHERE me.entity_id IN (${ph}) AND m.deleted_at IS NULL AND m.superseded_by IS NULL
+    WHERE me.entity_id IN (${ph}) AND ${sql}
     GROUP BY m.rowid
     ORDER BY ent_hits DESC, m.last_accessed DESC
     LIMIT ?
-  `).all(...matchedIds, limit)
+  `).all(...matchedIds, ...params, limit)
   return rows.map(r => ({ ...r, tags: safeJsonParse(r.tags, []), metadata: safeJsonParse(r.metadata, {}) }))
 }
 
@@ -2377,26 +2475,31 @@ export async function recallMemoriesHybrid(opts = {}) {
   if (queryEmbedding) {
     try {
       const retrieveVecRows = (candidateWindow) => {
-        const temporalCondition = candidateWindow ? 'AND m.created_at BETWEEN ? AND ?' : ''
-        const temporalParams = candidateWindow ? [candidateWindow.from, candidateWindow.to] : []
+        const { sql, params } = recallScope(opts, candidateWindow)
+        // Filtering *after* LIMIT loses matching rows outside the unfiltered
+        // nearest neighbours. sqlite-vec supports an IN subquery on its PK.
+        const restrictKnn = candidateWindow || opts.categories?.length || opts.types?.length
+        const eligible = restrictKnn
+          ? `AND memory_rowid IN (SELECT m.rowid FROM memories m WHERE ${sql})` : ''
         return db.prepare(`
           SELECT m.rowid AS rowid, m.*, v.distance AS vec_distance
           FROM (
             SELECT memory_rowid, distance
             FROM memories_vec
             WHERE embedding MATCH ?
+              ${eligible}
             ORDER BY distance
             LIMIT ?
           ) AS v
           JOIN memories m ON m.rowid = v.memory_rowid
-          WHERE m.deleted_at IS NULL AND m.superseded_by IS NULL
-            ${temporalCondition}
-        `).all(new Float32Array(queryEmbedding), candidateLimit, ...temporalParams)
+          WHERE ${sql}
+          ORDER BY v.distance
+        `).all(new Float32Array(queryEmbedding), ...(restrictKnn ? params : []), candidateLimit, ...params).slice(0, candidateLimit)
       }
 
       vecRows = retrieveVecRows(temporalWindow)
       if (temporalWindow && vecRows.length < TEMPORAL_HYSTERESIS_MIN_HITS) {
-        vecRows = retrieveVecRows(null)
+        vecRows = fillTemporalWindow(vecRows, retrieveVecRows(null), candidateLimit)
       }
       vecRows = vecRows.map(r => ({
         ...r,
@@ -2436,7 +2539,7 @@ export async function recallMemoriesHybrid(opts = {}) {
   // v2.5: entity path as RRF 4th source (ranked list, NOT an additive boost — additive at any
   // weight > the rrf*10 spread (~0.16) would re-drown relevance, the exact v2.4 fix). Pure SQL.
   // opts._noEntity skips it (A/B harness baseline only).
-  const entityRows = opts._noEntity ? [] : findEntityMatchedMemories(db, queryText, candidateLimit)
+  const entityRows = opts._noEntity ? [] : findEntityMatchedMemories(db, queryText, candidateLimit, opts, temporalWindow)
   if (!opts._noEntity) addRanks(entityRows, 'entity')
 
   traceRecallStep(trace, 'retrieval.candidates', {
@@ -2449,7 +2552,9 @@ export async function recallMemoriesHybrid(opts = {}) {
 
   // Apply level-aware RRF contributions + importance + time decay + decay_score (migration 003)
   const fusedCandidates = Array.from(rrfScores.values())
-    .sort((a, b) => b.rrf - a.rrf)
+    .sort((a, b) => (temporalWindow
+      ? Number(isInTemporalWindow(b.row, temporalWindow)) - Number(isInTemporalWindow(a.row, temporalWindow)) : 0)
+      || b.rrf - a.rrf)
     .slice(0, candidateLimit)
   traceRecallStep(trace, 'fusion.cap', {
     input: rrfScores.size,
@@ -2519,9 +2624,10 @@ export async function recallMemoriesHybrid(opts = {}) {
 
   merged.sort((a, b) => b.score - a.score)
   let result = merged.slice(0, limit)
+  reserveEvidence(db, result, opts, temporalWindow, trace)
 
   // migration 003: surfaced_random — when hybrid result < limit, 25% chance of cold pool surface
-  if (!opts._readOnly && result.length < limit) {
+  if (!opts._readOnly && result.length < limit && canSurfaceRandom(opts, temporalWindow)) {
     const surfaced = surfaceRandomMemories(db, result.map(r => r.rowid), limit - result.length, now)
     if (surfaced.length > 0) result = result.concat(surfaced)
   }
@@ -2588,6 +2694,7 @@ function memoryFallbackConversationSegments(queryText, opts = {}) {
     minImportance,
     _internal: true,
     suppressMiss: true,
+    _deferAccessBump: opts._deferAccessBump === true,
   })
   return memories.map(m => ({
     score: m.score || 0,
@@ -2707,6 +2814,7 @@ export function searchConversations(queryText, opts = {}) {
  * @param {Object} opts
  * @param {string} opts.query - current user message
  * @param {string} [opts.chatId] - current chat ID
+ * @param {string} [opts.category] - only return memories from this category
  * @param {number} [opts.memoryLimit] - number of memories to recall
  * @returns {Promise<string>} formatted memory context (empty string if none)
  */
@@ -2738,9 +2846,16 @@ export async function buildMemoryContext(opts = {}) {
   // _deferAccessBump defers the access_count/last_accessed write until the
   // section-level budget below has decided which rowids actually reach the
   // model (mneme#7 P1).
-  const memories = queryText
-    ? await recallMemoriesHybrid({ query: queryText, limit: memoryLimit, minImportance: 3, _trace: trace, _deferAccessBump: true })
-    : recallMemories({ limit: memoryLimit, minImportance: 7, _trace: trace, _deferAccessBump: true })
+  const options = {
+    query: queryText, limit: memoryLimit, minImportance: queryText ? 3 : 7,
+    categories: opts.category ? [opts.category] : undefined,
+    _trace: trace, _deferAccessBump: true, _explicitRecall: opts._source === 'mcp',
+  }
+  const named = options._explicitRecall ? namedRecall(getMemoryWriteDb(), queryText, options, trace) : null
+  const memories = named ?? (queryText ? await recallMemoriesHybrid(options) : recallMemories(options))
+  // Conversation history and goals do not have a memory category. A withdrawn
+  // name must be able to return no results, even if the chat mentions it.
+  const memoriesOnly = Boolean(opts.category || named !== null)
 
   // Nothing recalled may close the frame it is rendered into.
   //
@@ -2765,9 +2880,13 @@ export async function buildMemoryContext(opts = {}) {
       const surfaceMark = m.recall_source === 'surfaced_random' ? ' [surfaced]' : ''
       const tagText = Array.isArray(m.tags) ? frameSafe(m.tags.slice(0, 10).join(', ')).slice(0, 160) : ''
       const tagStr = tagText ? ` [${tagText}]` : ''
-      const age = Math.floor((Date.now() - m.created_at) / 86400_000)
-      const ageStr = age === 0 ? 'today' : age === 1 ? 'yesterday' : `${age}d ago`
-      const text = frameSafe(m.summary || m.content || '').slice(0, 300)
+      const age = (calendarDay(Date.now()) - calendarDay(m.event_time ?? m.created_at)) / 86400_000
+      const when = age === 0 ? 'today' : age === 1 ? 'yesterday' : age < 0 ? `in ${-age}d` : `${age}d ago`
+      const ageStr = when + (m.temporal_fallback && !m.temporal_match ? ', outside requested window' : '')
+      const body = frameSafe(named !== null ? m.content || m.summary : m.summary || m.content)
+      const text = named !== null
+        ? body.slice(0, 1800) + (body.length > 1800 ? '… [recall_by_id for full text]' : '')
+        : body.slice(0, 300)
       return {
         id: String(m.rowid),
         line: `[id:${m.rowid}] ${prefix}${levelMark}${surfaceMark} (${frameSafe(m.category)}, importance:${m.importance}, ${ageStr})${tagStr}\n   ${text}`,
@@ -2797,9 +2916,14 @@ export async function buildMemoryContext(opts = {}) {
   }
 
   // 2. Relevant conversation history segments
-  if (queryText) {
-    const segments = searchConversations(queryText, { chatId, limit: 2, contextWindow: 3 })
+  let conversationSection
+  let fallbackIds = []
+  if (queryText && !memoriesOnly) {
+    const segments = searchConversations(queryText, { chatId, limit: 2, contextWindow: 3, _deferAccessBump: true })
     if (segments.length > 0) {
+      fallbackIds = segments.filter(seg => seg.source === 'memories_fallback')
+        .flatMap(seg => seg.messages.map(m => m.metadata?.memory_rowid))
+        .filter(id => id != null).map(String)
       const convLines = segments.map(seg => {
         const sourceMark = seg.source === 'memories_fallback' ? ' [memory-fallback]' : ''
         return seg.messages.map(m => {
@@ -2812,13 +2936,14 @@ export async function buildMemoryContext(opts = {}) {
           return `  [${time}]${sourceMark} ${frameSafe(m.from_name || m.role)}: ${frameSafe(m.content).slice(0, 150)}`
         }).join('\n')
       })
-      sections.push(`<relevant-conversations>\n${convLines.join('\n---\n')}\n</relevant-conversations>`)
+      conversationSection = `<relevant-conversations>\n${convLines.join('\n---\n')}\n</relevant-conversations>`
+      sections.push(conversationSection)
     }
   }
 
   // 3. Active goals
   try {
-    const goals = getDb().prepare(`
+    const goals = memoriesOnly ? [] : getDb().prepare(`
       SELECT title, description, priority, progress, status
       FROM goals
       WHERE deleted_at IS NULL AND status IN ('planned', 'in_progress')
@@ -2895,12 +3020,18 @@ export async function buildMemoryContext(opts = {}) {
   // Bump last_accessed / access_count only for rowids that actually reached
   // the model, not every candidate returned by the underlying recall
   // (paired with _deferAccessBump on the recall calls above; mneme#7 P1).
-  if (injectedIds.length > 0) {
+  // Fallback text can duplicate a cited row, or disappear under the budget.
+  // Count visible rows once without making bare conversation text citable.
+  const displayed = new Set(injectedIds)
+  if (conversationSection && finalBudget.kept.includes(conversationSection)) {
+    for (const id of fallbackIds) displayed.add(id)
+  }
+  if (displayed.size > 0) {
     try {
       const now = Date.now()
       const stmt = getMemoryWriteDb().prepare(`UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE rowid = ?`)
       const tx = getDb().transaction((ids) => { for (const id of ids) stmt.run(now, Number(id)) })
-      tx(injectedIds)
+      tx(displayed)
     } catch {}
   }
   return finalRendered
@@ -2944,12 +3075,13 @@ export function selectColdPoolCandidates(db, { excludeRowids, take, nowMs } = {}
       SELECT rowid, * FROM memories
       WHERE deleted_at IS NULL
         AND superseded_by IS NULL
+        AND (expires_at IS NULL OR expires_at > ?)
         AND last_accessed < ?
         AND decay_score >= ?
         ${excludeClause}
       ORDER BY RANDOM()
       LIMIT ?
-    `).all(cutoff, SURFACE_DECAY_FLOOR, ...(excludeRowids || []), take ?? SURFACE_RANDOM_MAX)
+    `).all(nowMs ?? Date.now(), cutoff, SURFACE_DECAY_FLOOR, ...(excludeRowids || []), take ?? SURFACE_RANDOM_MAX)
     return rows.map(r => ({
       ...r,
       score: 0,
@@ -4512,8 +4644,13 @@ if (_isMain) {
       const format = getFlag('--format') || 'text'
 
       // Shared with the HTTP /recall endpoint so the two cannot drift.
+      // A dedicated Node IPC channel lets the hook settle against this same
+      // DB connection. Ordinary CLI callers still get their usual stdout.
+      let settle
+      const ipc = format === 'json' && hasFlag('--prompt-receipt') && process.connected
       const res = await recallForClients({
         query, limit, minImportance, levels: levelFilter,
+        onDisplayReceipt: ipc ? receipt => { settle = receipt } : undefined,
         requireVec: hasFlag('--require-vec'),
         preferVec: hasFlag('--prefer-vec'),
         source: getFlag('--source') || 'cli',
@@ -4522,7 +4659,23 @@ if (_isMain) {
       })
       const memories = res.hits
 
-      if (format === 'json') {
+      if (ipc) {
+        await new Promise(resolve => {
+          const done = ids => {
+            clearTimeout(timer)
+            process.off('message', done)
+            process.off('disconnect', done)
+            if (Array.isArray(ids)) {
+              try { settle?.(ids) } catch {}
+            }
+            resolve()
+          }
+          const timer = setTimeout(done, 500)
+          process.once('message', done)
+          process.once('disconnect', done)
+          process.send(res, err => { if (err) done() })
+        })
+      } else if (format === 'json') {
         process.stdout.write(JSON.stringify(res) + '\n')
 
       } else {

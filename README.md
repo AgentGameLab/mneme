@@ -105,13 +105,22 @@ Run via `runDecayCycle()` from a maintenance daemon's interval, alongside `expir
 
 Recall scoring (both FTS and hybrid paths) now multiplies by `decay_score`, so naturally-fresh records bubble up without manual TTL tuning. Records that haven't been through a cycle default to `1.0` (backward-compatible).
 
+### Targeted recall
+
+`recall_memory` applies the requested category to every candidate source. Category searches omit untyped history and goals. Time windows use `event_time` if present, otherwise `created_at`. Sparse windows keep matching records first and label out-of-window suggestions. Expired records are filtered even between maintenance runs.
+
+For a frequently requested original, place a JSON object in `<database-path>.aliases.local.json` next to the database. Map each name to an array of stable `memories.id` strings. For example, replace the placeholder in `{"release policy":["stable-id-here"]}` with the value from `SELECT id FROM memories WHERE rowid = ?` for the reviewed source. Keep this file private. To look up the original, call `recall_memory` with only the name.
+
+- Exact names are matched locally before embedding. Lookups follow supersession to a live record and stop on a missing, withdrawn, expired or cyclic target. An original longer than 1,800 characters can be read in full via `recall_by_id` using the returned row number.
+- Ordinary explicit searches may reserve one slot for literal evidence from a bounded FTS shortlist. The first hit stays in place. Set `MNEME_EVIDENCE_SLOT=0` to disable this extra search.
+- Add `--skip-prefix=[BATCH]` to the prompt hook to skip prompts starting with that literal prefix before retrieval. Repeat the option for more prefixes. With a compatible server or CLI, the hook confirms only the IDs it emitted after filtering and deduplication. Ordinary HTTP clients keep the original behavior unless they opt in with `request_receipt: true`. Receipts are single-use, bound to the request context, and expire after 30 seconds. Federated reads remain read-only.
+
 ### Surfaced Random Recall ("I Just Remembered")
 
-When `recall_memory` returns fewer records than requested, there's a **25% chance** of pulling 1-3 records from the **cold pool**:
+Unscoped library queries with spare slots can still surface 1–3 records from the cold pool with 25% probability. Explicit MCP memory lookups and category, type, tag or time searches skip this step. Cold candidates must meet both conditions.
 
-- `importance >= 8` (genuinely valuable, not noise)
-- Last accessed > 30 days ago (truly cold)
-- `decay_score >= 0.3` (not utterly buried)
+- Last accessed more than 30 days ago
+- `decay_score >= 0.3`
 
 Surfaced records carry `recall_source: 'surfaced_random'` so callers can distinguish them from query matches. `buildMemoryContext()` marks them with `[surfaced]` in the output.
 

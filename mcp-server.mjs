@@ -245,6 +245,7 @@ function createServer(hostId = DEFAULT_HOST, { transportMode = 'stdio' } = {}) {
       if (!policy.allowed) return blockedToolResponse(policy)
       const ctx = await buildMemoryContext({
         query,
+        category,
         memoryLimit: limit,
         // Label the caller so recall telemetry can tell an MCP tool call apart
         // from a CLI or hook one. This was dropped in a refactor and nobody
@@ -739,6 +740,20 @@ if (useHttp) {
   //   - SDK note: stateless mode requires fresh transport per request (high overhead),
   //     so we go stateful here.
   const sessions = new Map() // sessionId → { transport, server, lastUsed }
+  // Opt-in only for the plain recall endpoint. No durable query/receipt log.
+  // A lost reply expires without crediting unseen rows. Never infer access
+  // from a hook name or accept rowids without a server-issued capability.
+  const receipts = new Map()
+  function issueReceipt(owner, settle) {
+    const token = randomUUID()
+    const now = Date.now()
+    for (const [key, receipt] of receipts) {
+      if (receipt.expires > now && receipts.size < 1024) break
+      receipts.delete(key)
+    }
+    receipts.set(token, { owner, settle, expires: now + 30_000 })
+    return token
+  }
   let idleCount = 0
   function touchSession(entry) {
     clearTimeout(entry.idleTimer)
@@ -899,7 +914,7 @@ if (useHttp) {
       return
     }
 
-    if ((route === '/recall' || route === '/federated-recall') && req.method === 'POST') {
+    if ((route === '/recall' || route === '/federated-recall' || route === '/recall/settle') && req.method === 'POST') {
       const auth = resolveHost(req.headers['authorization'], HOST_TOKENS, { mode: AUTH_MODE, defaultHost: DEFAULT_HOST })
       if (!auth.ok) {
         res.writeHead(401, { 'Content-Type': 'application/json' })
@@ -908,6 +923,7 @@ if (useHttp) {
       }
       let body = ''
       let tooBig = false
+      req.setEncoding('utf8')
       req.on('data', chunk => {
         body += chunk
         // A recall query is a sentence. Anything past this is a client bug or
@@ -922,11 +938,21 @@ if (useHttp) {
         const { context, policy } = requestPrivacy(req, requestUrl.searchParams, p, auth.host)
         if (!policy.allowed) return sendJson(res, policy.status, blockedPersonalResult(policy))
         try {
+          const owner = JSON.stringify([auth.host, auth.authed, context])
+          if (route === '/recall/settle') {
+            const receipt = receipts.get(p.receipt_token)
+            if (!receipt || receipt.owner !== owner || receipt.expires <= Date.now() || !receipt.settle(p.injected_ids)) {
+              return sendJson(res, 400, { ok: false })
+            }
+            receipts.delete(p.receipt_token)
+            return sendJson(res, 200, { ok: true })
+          }
           if (typeof p.query !== 'string') {
             return sendJson(res, 400, { error: 'query (string) is required' })
           }
           const options = {
             query: p.query,
+            category: typeof p.category === 'string' ? p.category : undefined,
             limit: Number.isFinite(p.limit) ? p.limit : 10,
             minImportance: Number.isFinite(p.min_importance) ? p.min_importance : 0,
             levels: Array.isArray(p.levels) ? p.levels : (typeof p.level === 'string' && p.level ? p.level.split(',') : []),
@@ -942,7 +968,7 @@ if (useHttp) {
             source: typeof p.source === 'string' ? p.source.slice(0, 64) : 'http',
             sessionId: typeof p.session_id === 'string' ? p.session_id.slice(0, 128) : null,
           }
-          const includeLocations = p.include_locations !== false
+          const includeLocations = !options.category && p.include_locations !== false
           if (route === '/federated-recall' || p.federated === true) {
             const result = await federatedPersonalRecall({
               ...options, ...context, sources: p.sources, includeLocations,
@@ -950,7 +976,12 @@ if (useHttp) {
             })
             return sendJson(res, result.status, result)
           }
+          let token
+          if (p.request_receipt === true) {
+            options.onDisplayReceipt = settle => { token = issueReceipt(owner, settle) }
+          }
           const result = await recallForClients(options)
+          if (token) result.receipt_token = token
           if (includeLocations) result.locations = matchLocationsInPrompt(p.query, getCachedLocations().locations)
           sendJson(res, 200, result)
         } catch (e) {

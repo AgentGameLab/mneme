@@ -11,6 +11,8 @@
       "startup-and-fallback.test.mjs",
       "locald-startup-hotfix.test.mjs",
       "hooks/prompt-recall.test.mjs",
+      "prompt-receipt.integration.test.mjs",
+      "recall-precision.integration.test.mjs",
       "mcp-server-auth.test.mjs"
     ]
   ]

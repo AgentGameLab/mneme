@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { DAEMON_ENV_MARKERS } from '../lib/personal-federation.mjs'
 
 async function runRecall(t, hits, prompt = '看下为何耗这么多token', {
-  locations, stateDir, env = {}, requests = [], status = 200, toolInput,
+  locations, stateDir, env = {}, requests = [], status = 200, toolInput, args = [],
 } = {}) {
   const ownsState = !stateDir
   stateDir ??= mkdtempSync(join(tmpdir(), 'mneme-relevance-'))
@@ -35,7 +35,7 @@ async function runRecall(t, hits, prompt = '看下为何耗这么多token', {
   ]) delete childEnv[key]
   const hook = fileURLToPath(new URL(toolInput ? './tool-recall-pre.mjs' : './prompt-recall.mjs', import.meta.url))
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [hook], {
+    const child = spawn(process.execPath, [hook, ...args], {
       env: {
         ...childEnv, ...env, MNEME_HTTP_URL: `http://127.0.0.1:${server.address().port}/recall`,
         MNEME_STATE_DIR: stateDir,
@@ -55,6 +55,37 @@ async function runRecall(t, hits, prompt = '看下为何耗这么多token', {
 }
 
 const hit = (id, content, extra = {}) => ({ id, content, importance: 8, ...extra })
+
+test('skip-prefix excludes only matching user input before any transport or state change', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'mneme-skip-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  const cli = join(stateDir, 'cli.mjs')
+  const marker = join(stateDir, 'called')
+  writeFileSync(cli, "import {writeFileSync} from 'node:fs'; writeFileSync(process.env.MARKER, '')")
+  const requests = []
+  const options = { stateDir, requests, args: ['--skip-prefix=', '--skip-prefix=[auto]', '--skip-prefix=bot='],
+    env: { MNEME_INDEX_PATH: cli, MARKER: marker } }
+  const hits = [hit(7, 'service port settings')]
+  for (const prefix of ['[auto]', 'bot=', '\uFEFF <system-reminder>note</system-reminder>\n  [auto]']) {
+    assert.equal(await runRecall(t, hits, prefix + ' service port settings', options), '')
+  }
+  assert.equal(requests.length, 0)
+  assert.equal(existsSync(marker), false)
+  assert.equal(existsSync(join(stateDir, '.mneme-prompt-recall-injected-relevance-test.json')), false)
+  assert.match(await runRecall(t, hits, 'service port settings for [auto]', options), /\[id:7 /)
+  assert.equal(requests.length, 1) // Legacy endpoint has no receipt token.
+})
+
+test('mixed-format duplicate ids count only once within and across prompts', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'mneme-duplicates-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  const hits = [7, '7', 8, 9, 10].map(id => hit(id, 'service port settings'))
+  const run = () => runRecall(t, hits, 'service port settings', { stateDir })
+  const ids = text => [...text.matchAll(/\[id:(\d+) /g)].map(m => Number(m[1]))
+  assert.deepEqual(ids(await run()), [7, 8, 9])
+  assert.deepEqual(ids(await run()), [10])
+  assert.equal(await run(), '')
+})
 
 test('several unrelated search hits are not relevance evidence', async t => {
   const stdout = await runRecall(t, [
